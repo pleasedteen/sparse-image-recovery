@@ -18,7 +18,7 @@
  *   偏移 4   1 字节帧类型（1=HEAD 2=SEGM 3=EOFA）
  *   偏移 5   3 字节保留，发送方写 0
  *   偏移 8   BigUInt64 磁盘偏移（HEAD 帧写 0）
- *   偏移 16  BigUInt64 展开长度（HEAD 帧写 0；SEGM 必须为 BLOCK_SIZE 整数倍）
+ *   偏移 16  BigUInt64 展开长度（HEAD 帧写 0；SEGM 为字节数，可任意边界）
  *   偏移 24  BigUInt64 紧随帧头的载荷字节数
  *   偏移 32  32 字节保留，发送方写 0
  *
@@ -90,18 +90,23 @@ export function parseHeader(buf: Buffer): FrameHeader {
   return header;
 }
 
-/** 所有区段范围与查询范围都要求 4 KiB 对齐（块映射的最小粒度）。 */
-export function assertAligned(offset: number, length: number): void {
-  if (offset % BLOCK_SIZE !== 0 || length % BLOCK_SIZE !== 0) {
-    throw new ProtocolError(
-      `偏移与长度必须按 ${BLOCK_SIZE} 字节对齐（收到 offset=${offset}, length=${length}）`,
-    );
+/**
+ * 区段与查询范围只要求非空、落在磁盘内；**不要求** 4 KiB 对齐。
+ * 块映射已升级为字节级区间映射，可以表达任意字节边界。
+ */
+export function assertRange(offset: number, length: number): void {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) {
+    throw new ProtocolError('偏移与长度必须是安全整数');
+  }
+  if (offset < 0 || length <= 0) {
+    throw new ProtocolError(`非法范围（收到 offset=${offset}, length=${length}）`);
   }
 }
 
 /**
- * 测试数据模式：块 b（磁盘偏移 b*4096）的 4096 字节由 16 字节小端
- * 模式串重复填满，模式内容含块号与块内 8 字节窗口，压缩率适中且可逐块验证。
+ * 测试数据模式：磁盘绝对偏移 off 处（块 b = off/4096，块内偏移 off%4096）
+ * 由 16 字节小端模式串重复填满，模式内容含块号与块内 8 字节窗口，
+ * 压缩率适中且可逐字节验证。
  */
 export function patternByte(blockIndex: number, inBlockOffset: number): number {
   const slot = inBlockOffset % 16;
@@ -117,8 +122,7 @@ export function patternByte(blockIndex: number, inBlockOffset: number): number {
   return Math.floor(inBlockOffset / 16) & 0xff;
 }
 
-export function fillPatternBlock(buf: Buffer, blockIndex: number): void {
-  for (let i = 0; i < buf.length; i++) {
-    buf[i] = patternByte(blockIndex, i);
-  }
+/** 绝对磁盘偏移处的模式字节。 */
+export function patternByteAt(diskOffset: number): number {
+  return patternByte(Math.floor(diskOffset / BLOCK_SIZE), diskOffset % BLOCK_SIZE);
 }

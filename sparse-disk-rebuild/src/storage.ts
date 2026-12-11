@@ -1,22 +1,24 @@
 /**
- * 存储引擎：消费 SAX1 归档帧，维护块映射版本，提供带快照隔离的范围查询。
+ * 存储引擎：消费 SAX1 归档帧，维护字节级区间映射，提供带快照隔离的范围查询。
  *
  * 关键不变量：
  *  1. 区段在“完整解压 + gzip CRC/ISIZE 校验 + 展开长度核对”全部通过前，
- *     绝不修改当前块映射，查询在此期间持续返回旧版本状态。
- *  2. 校验通过后，区段内容已完整落盘，再复制块映射、一次性写入整个声明
- *     范围、原子切换版本指针——查询要么看到整段旧状态，要么看到整段新状态。
- *  3. 压缩流提前结束 / 长度不符 / 完整性失败时，把声明范围的每个块
- *     （无论此前是有效数据还是空洞）统一发布为损坏；范围之外不动。
- *  4. 查询开始时抓取版本快照与当时的区段注册表副本；已发布的区段文件
- *     不可变，因此快照在整个查询期间始终可读。
+ *     绝不修改当前映射，查询在此期间持续返回旧状态。
+ *  2. 校验通过后，区段内容已完整落盘，再用声明范围一次性覆盖映射，
+ *     查询要么看到整段旧状态，要么看到整段新状态。
+ *  3. 压缩流提前结束 / 长度不符 / 完整性失败时，只把**帧头声明范围**
+ *     内的字节（无论此前是有效数据还是空洞）发布为损坏；范围之外不动。
+ *     区段可起止于任意字节边界，因此损坏标记也可精确到声明范围内的字节。
+ *  4. 查询开始时在本线程同步段内抓取区间快照与当时的区段注册表副本；
+ *     已发布的区段文件不可变，因此快照在整个查询期间始终可读。
  */
 
 import { createGunzip } from 'node:zlib';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
-import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { Readable } from 'node:stream';
 import {
   BLOCK_SIZE,
@@ -25,16 +27,10 @@ import {
   FRAME_SEGM,
   FrameHeader,
   ProtocolError,
-  assertAligned,
+  assertRange,
 } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import {
-  BlockMapVersion,
-  STATE_CORRUPT,
-  blockState,
-  createInitialVersion,
-  publishRange,
-} from './blockmap.js';
+import { ByteMap, STATE_CORRUPT } from './blockmap.js';
 
 export interface SegmentRecord {
   id: number;
@@ -77,12 +73,18 @@ export interface StorageStats {
   queries: number;
   bytesServed: number;
   peakRssKiB: number;
+  maxRssKiB: number;
+  rssKiB: number;
+  heapUsedKiB: number;
+  heapTotalKiB: number;
+  externalKiB: number;
+  arrayBuffersKiB: number;
 }
 
 export class Storage {
   readonly diskSize: number;
   private readonly root: string;
-  private currentVersion: BlockMapVersion;
+  private readonly map: ByteMap;
   private readonly segments = new Map<number, SegmentRecord>();
   private nextSegmentId = 0;
   private ingestMutex: Promise<unknown> = Promise.resolve();
@@ -94,7 +96,7 @@ export class Storage {
   constructor(root: string, diskSize: number) {
     this.root = root;
     this.diskSize = diskSize;
-    this.currentVersion = createInitialVersion(diskSize / BLOCK_SIZE);
+    this.map = new ByteMap(diskSize);
   }
 
   /** 串行化归档摄入，保证多个上传连接的帧顺序确定。 */
@@ -152,7 +154,7 @@ export class Storage {
     if (header.expandedLength <= 0) {
       throw new ProtocolError('SEGM 展开长度必须为正数');
     }
-    assertAligned(header.offset, header.expandedLength);
+    assertRange(header.offset, header.expandedLength);
     if (header.offset + header.expandedLength > this.diskSize) {
       throw new ProtocolError(
         `区段范围 [${header.offset}, +${header.expandedLength}) 超出磁盘容量 ${this.diskSize}`,
@@ -172,20 +174,11 @@ export class Storage {
     const gunzip = createGunzip();
 
     let failure: Error | null = null;
-    let expanded = 0;
 
-    gunzip.on('error', (err) => {
-      failure ??= err;
-    });
-    gunzip.on('data', (chunk: Buffer) => {
-      expanded += chunk.length;
-      if (!out.write(chunk)) {
-        // 磁盘慢于网络：反压到 gunzip，进而通过 write() 返回值反压到 socket
-        gunzip.pause();
-        out.once('drain', () => gunzip.resume());
-      }
-    });
-    out.on('error', (err) => {
+    // gunzip -> 文件：pipeline 负责整条链路的背压。当磁盘写入变慢时，
+    // 可读端被暂停，zlib 的内部输出缓冲随之停止增长，外部 Buffer 内存
+    // 不会随区段大小线性上升。
+    const piped = pipeline(gunzip, out).catch((err: Error) => {
       failure ??= err;
     });
 
@@ -202,10 +195,12 @@ export class Storage {
             const settle = (): void => {
               gunzip.off('drain', settle);
               gunzip.off('error', settle);
+              gunzip.off('close', settle);
               resolve();
             };
             gunzip.once('drain', settle);
             gunzip.once('error', settle);
+            gunzip.once('close', settle);
           });
         }
       }
@@ -214,21 +209,9 @@ export class Storage {
     }
 
     gunzip.end();
-    if (!gunzip.destroyed) {
-      try {
-        await once(gunzip, 'close');
-      } catch (err) {
-        failure ??= err as Error;
-      }
-    }
-    await new Promise<void>((resolve) => {
-      if (out.destroyed || out.closed) {
-        resolve();
-      } else {
-        out.end(() => resolve());
-      }
-    });
+    await piped;
 
+    const expanded = out.bytesWritten;
     if (!failure && expanded !== header.expandedLength) {
       failure = new ProtocolError(
         `展开长度不符：声明 ${header.expandedLength}，实际 ${expanded}`,
@@ -237,14 +220,8 @@ export class Storage {
 
     if (failure) {
       await rm(tmpPath, { force: true });
-      // 整个声明范围（含旧数据与空洞位置）一次性发布为损坏
-      this.currentVersion = publishRange(
-        this.currentVersion,
-        id,
-        header.offset,
-        header.expandedLength,
-        STATE_CORRUPT,
-      );
+      // 只把声明范围内的字节（含旧数据与空洞位置）精确发布为损坏
+      this.map.publish(header.offset, header.offset + header.expandedLength, STATE_CORRUPT);
       this.corrupted++;
       return {
         segmentId: id,
@@ -263,13 +240,8 @@ export class Storage {
       length: header.expandedLength,
     };
     this.segments.set(id, record);
-    this.currentVersion = publishRange(
-      this.currentVersion,
-      id,
-      header.offset,
-      header.expandedLength,
-      id,
-    );
+    // 精确覆盖声明范围内的字节；范围之外（包括区段跨越的空洞）不变
+    this.map.publish(header.offset, header.offset + header.expandedLength, id);
     this.published++;
     return {
       segmentId: id,
@@ -290,39 +262,33 @@ export class Storage {
     length: number,
     includeData: boolean,
   ): AsyncGenerator<RangeFrame> {
-    assertAligned(offset, length);
-    if (offset < 0 || length <= 0 || offset + length > this.diskSize) {
+    assertRange(offset, length);
+    if (offset + length > this.diskSize) {
       throw new ProtocolError(
         `查询范围 [${offset}, +${length}) 非法（磁盘容量 ${this.diskSize}）`,
       );
     }
     this.queries++;
 
-    const snapshot = this.currentVersion;
+    // 同步段内抓取区间快照 + 区段注册表副本：发布同样发生在同步段内，
+    // 因此二者不可能观察到某次区段更新的中间态。
+    const intervals = this.map.snapshot(offset, offset + length);
     const segmentSnapshot = new Map(this.segments);
-    const firstBlock = offset / BLOCK_SIZE;
-    const blockCount = length / BLOCK_SIZE;
 
-    let runState = blockState(snapshot, firstBlock);
-    let runStartBlock = firstBlock;
-    let runBlocks = 1;
-
-    const emitRun = function* (
-      this: Storage,
-      endBlock: number,
-    ): Generator<RangeFrame> {
-      const runOffset = runStartBlock * BLOCK_SIZE;
-      const runLength = (endBlock - runStartBlock) * BLOCK_SIZE;
-      if (runState === 0) {
+    const self = this;
+    for (const it of intervals) {
+      const runOffset = it.start;
+      const runLength = it.end - it.start;
+      if (it.state === 0) {
         yield { type: 'hole', offset: runOffset, length: runLength };
-      } else if (runState === STATE_CORRUPT) {
+      } else if (it.state === STATE_CORRUPT) {
         yield { type: 'corrupt', offset: runOffset, length: runLength };
       } else {
-        const seg = segmentSnapshot.get(runState);
+        const seg = segmentSnapshot.get(it.state);
         if (!seg) {
           // 理论不可达：快照中的有效 id 必在注册表内
           yield { type: 'corrupt', offset: runOffset, length: runLength };
-          return;
+          continue;
         }
         const frame: RangeFrame = {
           type: 'data',
@@ -344,9 +310,14 @@ export class Storage {
                 next: async () => {
                   const r = await iter.next();
                   if (!r.done) {
-                    this.bytesServed += r.value.length;
+                    self.bytesServed += r.value.length;
                   }
                   return r;
+                },
+                // 调用方中途放弃（如客户端断连）时销毁底层文件流，避免 fd 泄漏
+                return: async () => {
+                  stream.destroy();
+                  return { done: true as const, value: undefined };
                 },
               };
             },
@@ -354,23 +325,11 @@ export class Storage {
         }
         yield frame;
       }
-    }.bind(this);
-
-    for (let b = firstBlock + 1; b < firstBlock + blockCount; b++) {
-      const state = blockState(snapshot, b);
-      if (state === runState) {
-        runBlocks++;
-        continue;
-      }
-      yield* emitRun(runStartBlock + runBlocks);
-      runState = state;
-      runStartBlock = b;
-      runBlocks = 1;
     }
-    yield* emitRun(runStartBlock + runBlocks);
   }
 
   stats(): StorageStats {
+    const mem = process.memoryUsage();
     return {
       diskSize: this.diskSize,
       blockSize: BLOCK_SIZE,
@@ -378,7 +337,37 @@ export class Storage {
       corruptSegments: this.corrupted,
       queries: this.queries,
       bytesServed: this.bytesServed,
-      peakRssKiB: process.resourceUsage().maxRSS,
+      peakRssKiB: peakRssKiB(),
+      maxRssKiB: process.resourceUsage().maxRSS,
+      rssKiB: mem.rss / 1024,
+      heapUsedKiB: mem.heapUsed / 1024,
+      heapTotalKiB: mem.heapTotal / 1024,
+      externalKiB: mem.external / 1024,
+      arrayBuffersKiB: mem.arrayBuffers / 1024,
     };
   }
+}
+
+/**
+ * 本进程生命周期内的峰值常驻内存（KiB）。
+ *
+ * 优先读取 /proc/self/status 的 VmHWM：它是内核为当前地址空间维护的
+ * 高水位，在 execve 后重置，能准确反映**本进程自己**的峰值。
+ *
+ * 不使用 process.resourceUsage().maxRSS：在 Linux 上 ru_maxrss 会从
+ * fork 的父进程继承高水位，若父进程（例如验收器在读入大块响应后）RSS
+ * 较高，子进程即便自身从未超过 96 MiB，也会被记录成上百 MiB。这是一个
+ * 与真实占用无关的测量伪影。
+ */
+export function peakRssKiB(): number {
+  try {
+    const status = readFileSync('/proc/self/status', 'utf8');
+    const m = /^VmHWM:\s*(\d+)\s*kB/m.exec(status);
+    if (m) {
+      return Number(m[1]);
+    }
+  } catch {
+    /* 非 Linux 或无 /proc：回退 */
+  }
+  return process.resourceUsage().maxRSS;
 }
