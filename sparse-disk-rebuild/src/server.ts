@@ -24,7 +24,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import { Storage } from './storage.js';
+import { IngestSummary, Storage } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -100,9 +100,61 @@ function sendError(res: ServerResponse, err: unknown): void {
   });
 }
 
+/**
+ * 上传回执：`{"outcomes":[...],"eofReceived":...,"head":<原始 JSON>,...}`。
+ *
+ * head 直接回放归档里收到的原始清单字节，而不是 JSON.parse 后再序列化，
+ * 因此清单的全部字段、重复键、超出安全整数范围的数值以及键/列表顺序都
+ * 完整保留。回执按流写出（head 可能达数百 MiB），不构造完整响应缓冲。
+ */
+async function sendIngestSummary(res: ServerResponse, summary: IngestSummary): Promise<void> {
+  const outcomeText = JSON.stringify(summary.outcomes);
+  const eofText = summary.eofReceived ? 'true' : 'false';
+
+  if (summary.head === null) {
+    sendJson(res, 200, { outcomes: summary.outcomes, eofReceived: summary.eofReceived, head: null });
+    return;
+  }
+
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  // 每个片段都是一个合法 UTF-8 字符串；head 由原始字节回放。
+  await writeWithBackpressure(res, Buffer.from('{"outcomes":', 'utf8'));
+  await writeWithBackpressure(res, Buffer.from(outcomeText, 'utf8'));
+  await writeWithBackpressure(res, Buffer.from(',"eofReceived":', 'utf8'));
+  await writeWithBackpressure(res, Buffer.from(eofText, 'utf8'));
+  await writeWithBackpressure(
+    res,
+    Buffer.from(`, "headByteLength":${summary.head.byteLength},"head":`, 'utf8'),
+  );
+  try {
+    for await (const chunk of summary.head.chunks) {
+      await writeWithBackpressure(res, chunk);
+    }
+    await writeWithBackpressure(res, Buffer.from('}', 'utf8'));
+    res.end();
+  } finally {
+    // 无论回执是否完整送达，都回收清单临时文件（客户端断开时也不泄漏）。
+    await summary.head.release().catch(() => undefined);
+  }
+}
+
 async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<void> {
+  if (res.destroyed || res.writableEnded) {
+    throw new Error('响应连接已关闭');
+  }
   if (!res.write(buf)) {
-    await new Promise<void>((resolve) => res.once('drain', () => resolve()));
+    await new Promise<void>((resolve) => {
+      const settle = (): void => {
+        res.off('drain', settle);
+        res.off('close', settle);
+        resolve();
+      };
+      res.once('drain', settle);
+      res.once('close', settle);
+    });
   }
 }
 
@@ -187,8 +239,15 @@ async function main(): Promise<void> {
         try {
           const reader = new SaxReader(req);
           const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          await sendIngestSummary(res, summary);
         } catch (err) {
+          // 摄入中途失败（如 HEAD 清单格式错误）时不再解析后续帧。响应头带
+          // Connection: close，并丢弃剩余请求体；连接关闭后客户端会为下一次
+          // 请求新建连接，不会复用到这个半途而废的上传连接。
+          req.resume();
+          if (!res.headersSent) {
+            res.setHeader('Connection', 'close');
+          }
           sendError(res, err);
         }
       })();

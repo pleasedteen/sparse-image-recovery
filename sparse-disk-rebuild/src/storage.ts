@@ -28,6 +28,7 @@ import {
   assertAligned,
 } from './format.js';
 import { SaxReader } from './sax-reader.js';
+import { ManifestValidator } from './manifest.js';
 import {
   BlockMapVersion,
   STATE_CORRUPT,
@@ -35,6 +36,9 @@ import {
   createInitialVersion,
   publishRange,
 } from './blockmap.js';
+
+/** HEAD 清单上限：256 MiB 采集清单是目标场景，留一倍余量。 */
+export const MAX_HEAD_BYTES = 512 * 1024 * 1024;
 
 export interface SegmentRecord {
   id: number;
@@ -51,8 +55,18 @@ export interface SegmentOutcome {
   reason?: string;
 }
 
+/** HEAD 帧的回执：原始 JSON 文本按序保留，不在服务端重组。 */
+export interface HeadEcho {
+  /** 原始清单字节数（不含帧头） */
+  byteLength: number;
+  /** 回放原始清单文本（按 UTF-8 分块，保持字节顺序） */
+  chunks: AsyncIterable<Buffer>;
+  /** 回执写出完毕后释放磁盘上的清单临时文件 */
+  release(): Promise<void>;
+}
+
 export interface IngestSummary {
-  head: Record<string, unknown> | null;
+  head: HeadEcho | null;
   outcomes: SegmentOutcome[];
   eofReceived: boolean;
 }
@@ -79,6 +93,17 @@ export interface StorageStats {
   peakRssKiB: number;
 }
 
+/** 等待可写流自然结束（不强制冲刷，调用方随后会检查错误）。 */
+function endWritable(stream: import('node:fs').WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (stream.destroyed || stream.closed) {
+      resolve();
+      return;
+    }
+    stream.end(() => resolve());
+  });
+}
+
 export class Storage {
   readonly diskSize: number;
   private readonly root: string;
@@ -100,7 +125,10 @@ export class Storage {
   /** 串行化归档摄入，保证多个上传连接的帧顺序确定。 */
   ingest(reader: SaxReader): Promise<IngestSummary> {
     const task = this.ingestMutex.then(() => this.doIngest(reader));
-    this.ingestMutex = task.catch(() => undefined);
+    this.ingestMutex = task.then(
+      () => undefined,
+      () => undefined,
+    );
     return task;
   }
 
@@ -114,19 +142,7 @@ export class Storage {
     if (first.type !== FRAME_HEAD) {
       throw new ProtocolError('归档第一帧必须是 HEAD');
     }
-    const headBuf = await reader.take(first.payloadLength);
-    let head: Record<string, unknown>;
-    try {
-      head = JSON.parse(headBuf.toString('utf8'));
-    } catch {
-      throw new ProtocolError('HEAD 元数据不是合法 JSON');
-    }
-    if (typeof head.diskSize === 'number' && head.diskSize !== this.diskSize) {
-      throw new ProtocolError(
-        `HEAD 声明 diskSize=${head.diskSize} 与服务端 ${this.diskSize} 不一致`,
-      );
-    }
-    summary.head = head;
+    summary.head = await this.ingestHead(reader, first);
 
     for (;;) {
       const frame = await reader.nextHeader();
@@ -146,6 +162,78 @@ export class Storage {
       summary.outcomes.push(await this.processSegment(reader, frame));
     }
     return summary;
+  }
+
+  /**
+   * HEAD 清单可能高达数百 MiB：边接收边做流式 JSON 校验，同时原样落盘。
+   * 校验失败立即删除临时文件并报格式错误；此时未注册任何文件，后续帧
+   * 一律不会处理，磁盘映射保持不变。
+   */
+  private async ingestHead(reader: SaxReader, header: FrameHeader): Promise<HeadEcho> {
+    if (header.payloadLength === 0) {
+      throw new ProtocolError('HEAD 元数据为空');
+    }
+    if (header.payloadLength > MAX_HEAD_BYTES) {
+      throw new ProtocolError(
+        `HEAD 元数据过大：${header.payloadLength} 字节（上限 ${MAX_HEAD_BYTES}）`,
+      );
+    }
+    const id = ++this.nextSegmentId;
+    const tmpPath = join(this.root, `head-${id}.json`);
+    const out = createWriteStream(tmpPath, { highWaterMark: 128 * 1024 });
+    const validator = new ManifestValidator();
+
+    let failure: Error | null = null;
+    out.on('error', (err) => {
+      failure ??= err;
+    });
+
+    try {
+      for await (const chunk of reader.payload(header.payloadLength)) {
+        if (failure) {
+          continue;
+        }
+        validator.write(chunk);
+        if (!out.write(chunk)) {
+          await once(out, 'drain');
+        }
+      }
+      await endWritable(out);
+    } catch (err) {
+      failure ??= err as Error;
+      out.destroy();
+    }
+
+    if (failure) {
+      await rm(tmpPath, { force: true });
+      throw failure;
+    }
+
+    let info;
+    try {
+      info = validator.end();
+    } catch (err) {
+      await rm(tmpPath, { force: true });
+      throw err;
+    }
+    if (info.diskSize !== undefined && info.diskSize !== this.diskSize) {
+      await rm(tmpPath, { force: true });
+      throw new ProtocolError(
+        `HEAD 声明 diskSize=${info.diskSize} 与服务端 ${this.diskSize} 不一致`,
+      );
+    }
+
+    const path = tmpPath;
+    return {
+      byteLength: info.byteLength,
+      chunks: {
+        [Symbol.asyncIterator]: () => {
+          const stream: Readable = createReadStream(path, { highWaterMark: 128 * 1024 });
+          return (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+        },
+      },
+      release: () => rm(path, { force: true }),
+    };
   }
 
   private validateRange(header: FrameHeader): void {

@@ -1,9 +1,11 @@
 /**
  * SAX1 流式读取器。
  *
- * 直接消费 Node 的 IncomingMessage：内部维护一个小缓冲队列，数据不足
- * 时 await 上游；队列积压超过 QUEUE_HIGH_WATER 时暂停 socket，消费后
- * 恢复，保证慢查询/慢磁盘不会把整个归档缓冲进内存。
+ * 直接消费 Node 的 IncomingMessage / Readable 异步迭代器。采用异步迭代而非
+ * 手动 'readable' + pause/resume 队列：后者在 IncomingMessage 上无法真正
+ * 限制缓冲量（暂停时 socket 仍会把数据灌进内部缓冲），遇到 256 MiB 的
+ * HEAD 清单会把整份载荷攒进内存。异步迭代器在每次 next() 之间不预读，
+ * 内存中始终只有当前小块，天然具备正确的背压。
  *
  * 用法：
  *   const reader = new SaxReader(req);
@@ -24,114 +26,52 @@ import {
   parseHeader,
 } from './format.js';
 
-const QUEUE_HIGH_WATER = 128 * 1024;
-
-interface Waiter {
-  size: number;
-  resolve: (buf: Buffer) => void;
-  reject: (err: Error) => void;
-}
+/** 单次向上游索取的字节上限；决定内存中压缩数据的最大驻留量。 */
+const READ_CHUNK = 32 * 1024;
 
 export class SaxReader {
-  private readonly stream: Readable;
-  private readonly queue: Buffer[] = [];
-  private queuedBytes = 0;
+  private readonly iterator: AsyncIterator<Buffer>;
+  /** 迭代器已取出、尚未消费的残片。 */
+  private buffered: Buffer | null = null;
   private finished = false;
-  private pending: Waiter | null = null;
 
   constructor(stream: Readable) {
-    this.stream = stream;
-    this.stream.on('error', (err) => this.fail(err));
-    this.stream.on('end', () => {
-      this.finished = true;
-      if (this.pending && this.queuedBytes === 0) {
-        const waiter = this.pending;
-        this.pending = null;
-        waiter.reject(new ProtocolError('归档连接在帧传输中途结束'));
-      }
-    });
-    this.stream.on('readable', () => this.drain());
+    this.iterator = (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
   }
 
-  private drain(): void {
-    let chunk: Buffer | null;
-    while ((chunk = this.stream.read() as Buffer | null) !== null) {
-      this.queue.push(chunk);
-      this.queuedBytes += chunk.length;
-    }
-    if (this.pending && this.queuedBytes > 0) {
-      const waiter = this.pending;
-      this.pending = null;
-      const n = Math.min(waiter.size, this.queuedBytes);
-      waiter.resolve(this.takeFromQueue(n));
-    }
-    this.applyBackpressure();
-  }
-
-  private applyBackpressure(): void {
-    if (this.queuedBytes >= QUEUE_HIGH_WATER) {
-      this.stream.pause();
-    } else {
-      this.stream.resume();
-    }
-  }
-
-  private fail(err: Error): void {
-    if (this.pending) {
-      const waiter = this.pending;
-      this.pending = null;
-      waiter.reject(err);
-    }
-  }
-
-  /** 从队列头部取出恰好 n 字节（n <= queuedBytes，可能截断队首缓冲）。 */
-  private takeFromQueue(n: number): Buffer {
-    const head = this.queue[0]!;
-    if (head.length === n) {
-      this.queue.shift();
-      this.queuedBytes -= n;
-      return head;
-    }
-    if (head.length > n) {
-      const out = head.subarray(0, n);
-      this.queue[0] = head.subarray(n);
-      this.queuedBytes -= n;
-      return out;
-    }
-    const out = Buffer.allocUnsafe(n);
-    let copied = 0;
-    while (copied < n) {
-      const cur = this.queue[0]!;
-      const need = n - copied;
-      if (cur.length <= need) {
-        cur.copy(out, copied);
-        copied += cur.length;
-        this.queuedBytes -= cur.length;
-        this.queue.shift();
-      } else {
-        cur.copy(out, copied, 0, need);
-        this.queue[0] = cur.subarray(need);
-        this.queuedBytes -= need;
-        copied += need;
-      }
-    }
-    return out;
-  }
-
-  /** 读取至多 max 字节的一个数据块（至少 1 字节，除非流结束）。 */
-  private readSome(max: number): Promise<Buffer> {
-    if (this.queuedBytes > 0) {
-      const n = Math.min(max, this.queuedBytes);
-      this.applyBackpressure();
-      return Promise.resolve(this.takeFromQueue(n));
-    }
+  /** 取下一块上游数据（可能小于 READ_CHUNK），流结束时返回 null。 */
+  private async nextChunk(): Promise<Buffer | null> {
     if (this.finished) {
-      return Promise.reject(new ProtocolError('归档连接在帧传输中途结束'));
+      return null;
     }
-    return new Promise<Buffer>((resolve, reject) => {
-      this.pending = { size: max, resolve, reject };
-      this.stream.resume();
-    });
+    const r = await this.iterator.next();
+    if (r.done) {
+      this.finished = true;
+      return null;
+    }
+    return r.value;
+  }
+
+  /** 读取至多 max 字节（至少 1 字节，除非流已结束）。 */
+  private async readSome(max: number): Promise<Buffer> {
+    if (this.buffered !== null) {
+      const buf = this.buffered;
+      if (buf.length <= max) {
+        this.buffered = null;
+        return buf;
+      }
+      this.buffered = buf.subarray(max);
+      return buf.subarray(0, max);
+    }
+    const chunk = await this.nextChunk();
+    if (chunk === null) {
+      throw new ProtocolError('归档连接在帧传输中途结束');
+    }
+    if (chunk.length <= max) {
+      return chunk;
+    }
+    this.buffered = chunk.subarray(max);
+    return chunk.subarray(0, max);
   }
 
   /** 读取恰好 n 字节。 */
@@ -139,15 +79,18 @@ export class SaxReader {
     if (n === 0) {
       return Buffer.alloc(0);
     }
-    const parts: Buffer[] = [];
-    let remaining = n;
+    const first = await this.readSome(n);
+    if (first.length === n) {
+      return first;
+    }
+    const parts: Buffer[] = [first];
+    let remaining = n - first.length;
     while (remaining > 0) {
       const buf = await this.readSome(remaining);
       parts.push(buf);
       remaining -= buf.length;
     }
-    this.applyBackpressure();
-    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, n);
+    return Buffer.concat(parts, n);
   }
 
   /**
@@ -155,14 +98,14 @@ export class SaxReader {
    * 返回 null。
    */
   async nextHeader(): Promise<FrameHeader | null> {
-    if (this.finished && this.queuedBytes === 0) {
+    if (this.finished && this.buffered === null) {
       return null;
     }
     let buf: Buffer;
     try {
       buf = await this.readExact(HEADER_SIZE);
     } catch (err) {
-      if (this.finished && this.queuedBytes === 0) {
+      if (this.finished && this.buffered === null) {
         return null;
       }
       throw err;
@@ -176,13 +119,13 @@ export class SaxReader {
   }
 
   /**
-   * 异步生成当前 SEGM 帧的压缩载荷块。调用方必须把生成器跑完，
-   * 即使解压中途报错也要 drain 剩余字节，帧边界才能保持正确。
+   * 异步生成当前 SEGM/HEAD 帧的载荷块。调用方必须把生成器跑完，
+   * 即使中途报错也要 drain 剩余字节，帧边界才能保持正确。
    */
   async *payload(total: number): AsyncGenerator<Buffer, void, void> {
     let remaining = total;
     while (remaining > 0) {
-      const buf = await this.readExact(Math.min(remaining, 32 * 1024));
+      const buf = await this.readExact(Math.min(remaining, READ_CHUNK));
       remaining -= buf.length;
       yield buf;
     }
