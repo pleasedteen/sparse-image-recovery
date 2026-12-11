@@ -1,21 +1,32 @@
 /**
- * 重放验收器：一条命令完成“完整版本 / 末尾校验失败 / 压缩流截断”三轮对照。
+ * 重放验收器：两条命令内完成“合法 224 MiB 来源清单 / 清单末尾括号不配对”
+ * 两轮对照，每轮都是独立的全新服务进程（独立 dataDir）。
  *
- * 每轮各启动一个全新的单进程服务（独立 dataDir），执行：
- *   1. 上传前查询：声明范围必须是空洞；
- *   2. 一路慢速上传 SAX1，另一路并发反复查询——所有在发布前完成的
- *      查询都必须看到更新前的完整状态（单帧 hole），且至少有若干次
- *      查询确实在上传结束前完成；
- *   3. 发布后按 round 语义校验数据帧字节、损坏帧、空洞帧与跨界范围；
- *   4. 再上传一个小补丁区段，验证后续有效区段只更新自身覆盖部分。
+ * 第一轮（合法清单）：
+ *   1. 上传前声明范围为空洞；
+ *   2. 一路慢速上传（HEAD 清单约 224 MiB），另一路并发反复读盘查询——所有
+ *      在发布前完成的查询都看到更新前的完整状态（单帧 hole），证明清单尚未
+ *      收完时即可独立读盘；
+ *   3. 上传回执须完整返回 HEAD 中的元数据（逐字节比对清单区段）；
+ *   4. 发布后校验数据帧字节、空洞与跨界范围；
+ *   5. 再上传一个小补丁区段，验证后续有效区段照常覆盖磁盘。
  *
- * 退出码 0 表示全部检查通过；进程峰值 RSS 取自服务进程自身的
- * process.resourceUsage().maxRSS（KiB），阈值 192 MiB。
+ * 第二轮（末尾括号不配对）：
+ *   1. 先用一个有效小补丁区段在磁盘上留下真实字节；
+ *   2. 上传清单末尾才出现不配对括号的 224 MiB 归档，期间并发读盘须始终看到
+ *      既有字节与空洞；
+ *   3. 上传须返回 HTTP 400；
+ *   4. 磁盘保留上传前的字节与空洞（前后元数据快照逐帧相等、补丁字节不变）。
+ *
+ * 服务进程峰值 RSS 取自其自身 process.resourceUsage().maxRSS（KiB），
+ * 每轮都必须 ≤ 192 MiB。
  */
 
 import { spawn, ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { open, mkdir, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { BLOCK_SIZE, patternByte } from './format.js';
 
 const MiB = 1024 * 1024;
@@ -24,7 +35,10 @@ const SEG_OFFSET = 64 * MiB;
 const SEG_LENGTH = 288 * MiB;
 const PATCH_OFFSET = SEG_OFFSET + 16 * MiB;
 const PATCH_LENGTH = 8 * MiB;
+/** 两轮均使用约 224 MiB 的 HEAD 来源清单，验证大清单的流式处理。 */
+const HEAD_PAD = 224 * MiB;
 const RSS_LIMIT_KIB = 192 * 1024;
+const HEADER_SIZE = 64;
 
 interface CheckResult {
   name: string;
@@ -43,6 +57,18 @@ interface QueryResult {
   frames: DataFrameMeta[];
   /** 每个 data 帧对应一份完整字节（仅 metadataOnly=false 时存在） */
   payloads: Buffer[];
+}
+
+interface UploadResult {
+  status: number;
+  summary: unknown | null;
+  concurrentQueries: number;
+  preStateQueries: number;
+  nonPreStateQueries: number;
+  /** HEAD 清单区段与归档原始字节逐字节一致 */
+  headMatches: boolean;
+  receiptContentLengthOk: boolean;
+  eofReceived: boolean | null;
 }
 
 class Failures extends Error {}
@@ -71,50 +97,159 @@ async function runNode(script: string, args: string[], cwd: string): Promise<str
 
 async function generateArchives(workDir: string): Promise<{
   good: string;
-  badFlip: string;
-  badTrunc: string;
+  badUnbalanced: string;
   patch: string;
 }> {
   const dist = join(process.cwd(), 'dist');
   const gen = join(dist, 'generate.js');
   const good = join(workDir, 'good.sax1');
-  const badFlip = join(workDir, 'bad-flip.sax1');
-  const badTrunc = join(workDir, 'bad-truncate.sax1');
+  const badUnbalanced = join(workDir, 'bad-unbalanced.sax1');
   const patch = join(workDir, 'patch.sax1');
   const common = ['--disk-size', String(DISK_SIZE), '--gzip-level', '1'];
   const seg = `${SEG_OFFSET}:${SEG_LENGTH}:pattern`;
+  const headPad = ['--head-pad', String(HEAD_PAD)];
   await Promise.all([
-    runNode(gen, [...common, '--out', good, '--seg', seg], workDir),
-    runNode(gen, [...common, '--out', badFlip, '--seg', seg, '--bad', 'flip'], workDir),
-    runNode(gen, [...common, '--out', badTrunc, '--seg', seg, '--bad', 'truncate'], workDir),
+    runNode(gen, [...common, ...headPad, '--out', good, '--seg', seg], workDir),
     runNode(
       gen,
-      [
-        ...common,
-        '--out',
-        patch,
-        '--seg',
-        `${PATCH_OFFSET}:${PATCH_LENGTH}:fill:171`,
-      ],
+      [...common, ...headPad, '--head-unbalanced', '--out', badUnbalanced, '--seg', seg],
+      workDir,
+    ),
+    runNode(
+      gen,
+      [...common, '--out', patch, '--seg', `${PATCH_OFFSET}:${PATCH_LENGTH}:fill:171`],
       workDir,
     ),
   ]);
-  return { good, badFlip, badTrunc, patch };
+  return { good, badUnbalanced, patch };
 }
 
+/** 读取归档开头的 HEAD 帧头，返回其载荷字节数。 */
+async function readArchiveHeadLength(archivePath: string): Promise<number> {
+  const handle = await open(archivePath, 'r');
+  try {
+    const hdr = Buffer.alloc(HEADER_SIZE);
+    const { bytesRead } = await handle.read(hdr, 0, HEADER_SIZE, 0);
+    if (bytesRead !== HEADER_SIZE) {
+      throw new Error('归档过短，缺少 HEAD 帧头');
+    }
+    return Number(hdr.readBigUInt64LE(24));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hashArchiveHead(archivePath: string, headLength: number): Promise<string> {
+  const hash = createHash('sha256');
+  if (headLength === 0) {
+    return hash.digest('hex');
+  }
+  const stream = createReadStream(archivePath, {
+    start: HEADER_SIZE,
+    end: HEADER_SIZE + headLength - 1,
+    highWaterMark: 128 * 1024,
+  });
+  for await (const chunk of stream) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * 以流方式消费上传回执，避免把数百 MiB 回执整体缓存进验收器内存：
+ *   { "head": <HEAD 原始字节>, "outcomes": [...], "eofReceived": bool }
+ * 其中 `<HEAD 原始字节>` 必须与归档 HEAD 载荷逐字节相同。
+ */
+async function consumeReceipt(
+  response: Response,
+  archivePath: string,
+): Promise<{
+  headMatches: boolean;
+  contentLengthOk: boolean;
+  eofReceived: boolean | null;
+  summary: unknown | null;
+}> {
+  const headLength = await readArchiveHeadLength(archivePath);
+  const expectedHeadHash = await hashArchiveHead(archivePath, headLength);
+  const prefix = Buffer.from('{"head":', 'utf8');
+  const body = response.body;
+  if (!body) {
+    return { headMatches: false, contentLengthOk: false, eofReceived: null, summary: null };
+  }
+
+  const headHash = createHash('sha256');
+  const suffixParts: Buffer[] = [];
+  let prefixOk = true;
+  let total = 0;
+  const bodyIter = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  for (;;) {
+    const step = await bodyIter.next();
+    if (step.done) {
+      break;
+    }
+    const chunk = Buffer.from(step.value);
+    total += chunk.length;
+    let pos = 0;
+    while (pos < chunk.length) {
+      const abs = total - chunk.length + pos;
+      if (abs < prefix.length) {
+        const n = Math.min(prefix.length - abs, chunk.length - pos);
+        if (prefixOk && !chunk.subarray(pos, pos + n).equals(prefix.subarray(abs, abs + n))) {
+          prefixOk = false;
+        }
+        pos += n;
+      } else if (abs < prefix.length + headLength) {
+        const n = Math.min(prefix.length + headLength - abs, chunk.length - pos);
+        headHash.update(chunk.subarray(pos, pos + n));
+        pos += n;
+      } else {
+        suffixParts.push(chunk.subarray(pos));
+        pos = chunk.length;
+      }
+    }
+  }
+
+  const suffix = Buffer.concat(suffixParts).toString('utf8');
+  let parsed: { outcomes: unknown[]; eofReceived: boolean } | null = null;
+  try {
+    // suffix 形如 ,"outcomes":[...],"eofReceived":true}，拼上前缀即为合法 JSON
+    parsed = JSON.parse(`{"head":0${suffix}`) as {
+      outcomes: unknown[];
+      eofReceived: boolean;
+    };
+  } catch {
+    parsed = null;
+  }
+  const headMatches = prefixOk && headHash.digest('hex') === expectedHeadHash;
+  const declared = Number(response.headers.get('content-length'));
+  const contentLengthOk = Number.isFinite(declared) && declared === total;
+  return {
+    headMatches,
+    contentLengthOk,
+    eofReceived: parsed?.eofReceived ?? null,
+    summary: parsed,
+  };
+}
+
+/**
+ * 慢速上传归档，同时不断调用 probe 读盘。probe 返回 true 表示仍观察到
+ * 上传前的磁盘状态。计数 concurrentQueries（上传结束前完成的查询）与
+ * preStateQueries（其中看到上传前状态的查询）。
+ */
 async function uploadWithPacing(
   baseUrl: string,
   filePath: string,
-  onBeforePublish: () => void,
-): Promise<{ summary: unknown; concurrentQueries: number; prePublishQueries: number }> {
+  probe: () => Promise<boolean>,
+): Promise<UploadResult> {
   const handle = await open(filePath, 'r');
   const nodeReadable = handle.createReadStream({ highWaterMark: 256 * 1024 });
-  // 用异步迭代器消费，避免在缓冲不足时手动 read(size) 误判流结束
   const nodeIter = nodeReadable[Symbol.asyncIterator]();
   let uploadDone = false;
-  let prePublishQueries = 0;
+  let preStateQueries = 0;
+  let concurrentQueries = 0;
+  let nonPreStateQueries = 0;
 
-  // 轻微节流（每个数据块暂停 2ms，总量约 1s 内），给并发查询留出明确窗口
+  // 轻微节流（每个数据块暂停 1ms），给并发查询留出明确窗口
   const webStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       const { value, done } = await nodeIter.next();
@@ -122,7 +257,7 @@ async function uploadWithPacing(
         controller.close();
         return;
       }
-      await new Promise((r) => setTimeout(r, 2));
+      await new Promise((r) => setTimeout(r, 1));
       controller.enqueue(value);
     },
     cancel() {
@@ -143,42 +278,48 @@ async function uploadWithPacing(
     duplex: 'half',
   } as RequestInit);
 
-  // 并发查询循环：上传期间反复探测声明范围。
-  // 发布前：该范围必为单帧 hole；一旦观察到别的状态说明发布已发生。
   const queryLoop = (async () => {
-    let count = 0;
     while (!uploadDone) {
-      const res = await fetch(
-        `${baseUrl}/range?offset=${SEG_OFFSET}&length=${SEG_LENGTH}&metadata=1`,
-      ).catch(() => null);
-      if (res === null) {
-        return count;
+      const stillPreState = await probe().catch(() => null);
+      if (stillPreState === null) {
+        return;
       }
-      const q = await parseQueryResponse(res);
-      count++;
-      const stillHole = q.frames.length === 1 && q.frames[0]!.type === 'hole';
-      if (stillHole && !uploadDone) {
-        prePublishQueries++;
-        onBeforePublish();
+      concurrentQueries++;
+      if (stillPreState) {
+        preStateQueries++;
+      } else {
+        nonPreStateQueries++;
       }
-      if (!stillHole) {
-        return count;
-      }
-      await sleep(20);
+      await sleep(10);
     }
-    return count;
   })();
 
   const response = await uploadPromise;
   uploadDone = true;
-  const concurrentQueries = await queryLoop;
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`上传失败 HTTP ${response.status}: ${text}`);
-  }
-  const summary = await response.json();
+  await queryLoop;
   await handle.close();
-  return { summary, concurrentQueries, prePublishQueries };
+
+  const status = response.status;
+  if (status !== 200 && status !== 400) {
+    const text = await response.text();
+    throw new Error(`上传返回意外状态 HTTP ${status}: ${text.slice(0, 200)}`);
+  }
+  const receipt =
+    status === 200
+      ? await consumeReceipt(response, filePath)
+      : // 非 200：立即取消响应体，避免 undici 在后台把整个响应缓冲进内存
+        (await response.body?.cancel().catch(() => undefined),
+        { headMatches: false, contentLengthOk: false, eofReceived: null, summary: null });
+  return {
+    status,
+    summary: receipt.summary,
+    concurrentQueries,
+    preStateQueries,
+    nonPreStateQueries,
+    headMatches: receipt.headMatches,
+    receiptContentLengthOk: receipt.contentLengthOk,
+    eofReceived: receipt.eofReceived,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -262,6 +403,15 @@ function assertFramesContiguous(frames: DataFrameMeta[], offset: number, length:
   }
 }
 
+async function uploadFile(baseUrl: string, filePath: string): Promise<Response> {
+  return fetch(`${baseUrl}/archive`, {
+    method: 'POST',
+    body: await fileToWebStream(filePath),
+    headers: { 'content-type': 'application/x-sax1' },
+    duplex: 'half',
+  } as RequestInit);
+}
+
 async function startServer(
   projectDir: string,
   dataDir: string,
@@ -334,11 +484,11 @@ async function runRound(
   roundName: string,
   archivePath: string,
   patchPath: string,
-  expectCorrupt: boolean,
+  expectSuccess: boolean,
   workDir: string,
 ): Promise<CheckResult[]> {
   const dataDir = join(workDir, roundName, 'data');
-  await mkdir(dirname(dataDir), { recursive: true });
+  await mkdir(join(workDir, roundName), { recursive: true });
   const server = await startServer(projectDir, dataDir);
   const baseUrl = server.baseUrl;
   const checks: CheckResult[] = [];
@@ -352,75 +502,123 @@ async function runRound(
   };
 
   try {
-    // 1. 上传前：声明范围与相邻区域均为空洞
+    // 第二轮先放置一个有效补丁区段，制造需要保留的真实字节
+    if (!expectSuccess) {
+      const patchResp = await uploadFile(baseUrl, patchPath);
+      if (!patchResp.ok) {
+        throw new Failures(`预置补丁上传失败: ${await patchResp.text()}`);
+      }
+      await patchResp.arrayBuffer();
+    }
+
     const before = await query(baseUrl, SEG_OFFSET, SEG_LENGTH, true);
-    record('上传前声明范围为完整空洞', () => {
-      if (before.frames.length !== 1 || before.frames[0]!.type !== 'hole') {
-        throw new Failures(`实际帧: ${JSON.stringify(before.frames)}`);
-      }
-    });
 
-    // 2. 并发上传 + 上传结束前查询
-    let prePublishQueries = 0;
-    const { summary, concurrentQueries } = await uploadWithPacing(
-      baseUrl,
-      archivePath,
-      () => {
-        prePublishQueries++;
-      },
-    );
-    const outcome = (summary as { outcomes: Array<{ status: string }> }).outcomes[0];
+    // 上传前的状态：第一轮为整段空洞；第二轮为“空洞 + 补丁数据 + 空洞”
+    const preStateHolds = async (): Promise<boolean> => {
+      const probe = await query(baseUrl, SEG_OFFSET, SEG_LENGTH, true);
+      if (!expectSuccess) {
+        // 需同时证明补丁字节仍可读
+        const patchProbe = await query(baseUrl, PATCH_OFFSET, 4 * BLOCK_SIZE, true);
+        if (!(patchProbe.frames.length === 1 && patchProbe.frames[0]!.type === 'data')) {
+          return false;
+        }
+      }
+      return JSON.stringify(probe.frames) === JSON.stringify(before.frames);
+    };
+
     record(
-      expectCorrupt ? '服务端将坏区段标记为 corrupt' : '服务端将完整区段发布为 published',
+      expectSuccess ? '上传前声明范围为完整空洞' : '预置补丁后，声明范围状态稳定可读',
       () => {
-        if (!outcome || outcome.status !== (expectCorrupt ? 'corrupt' : 'published')) {
-          throw new Failures(`区段处理结果异常: ${JSON.stringify(outcome)}`);
+        if (expectSuccess) {
+          if (before.frames.length !== 1 || before.frames[0]!.type !== 'hole') {
+            throw new Failures(`实际帧: ${JSON.stringify(before.frames)}`);
+          }
+        } else {
+          // 应为 hole + data(补丁) + hole 三段，且补丁范围恰好为 data
+          const dataFrames = before.frames.filter((f) => f.type === 'data');
+          if (dataFrames.length !== 1 || dataFrames[0]!.offset !== PATCH_OFFSET) {
+            throw new Failures(`补丁状态异常: ${JSON.stringify(before.frames)}`);
+          }
         }
       },
     );
-    record('上传结束前至少完成 3 次独立查询', () => {
-      if (concurrentQueries < 3) {
-        throw new Failures(`仅完成 ${concurrentQueries} 次并发查询`);
-      }
-    });
-    record('发布前完成的查询全部看到更新前状态（单帧 hole）', () => {
-      if (prePublishQueries < 3) {
-        throw new Failures(`发布前仅完成 ${prePublishQueries} 次查询，无法证明并发可见性`);
-      }
-    });
 
-    // 3. 发布后：全范围元数据
-    const after = await query(baseUrl, SEG_OFFSET, SEG_LENGTH, true);
-    record(
-      expectCorrupt
-        ? '坏区段声明范围整体为单帧 corrupt（含原空洞位置）'
-        : '完整区段声明范围整体为单帧 data（原子发布，无中间态）',
-      () => {
+    // 慢速上传，期间并发读盘
+    const upload = await uploadWithPacing(baseUrl, archivePath, preStateHolds);
+
+    record('清单尚未收完时即可独立读盘（上传期间完成 ≥3 次查询）', () => {
+      if (upload.concurrentQueries < 3) {
+        throw new Failures(`上传期间仅完成 ${upload.concurrentQueries} 次查询`);
+      }
+    });
+    if (expectSuccess) {
+      // 发布发生在响应返回之前，因此个别查询可能在发布后完成并看到新状态；
+      // 关键是在上传结束前有若干查询已看到完整的上传前状态。
+      record('上传结束前多次查询看到上传前状态（单帧 hole）', () => {
+        if (upload.preStateQueries < 3) {
+          throw new Failures(`仅 ${upload.preStateQueries} 次查询看到上传前状态`);
+        }
+      });
+    } else {
+      // 第二轮磁盘不会变化：任何一次查询都不得看到上传前以外的状态。
+      record('上传期间所有查询看到上传前状态（字节与空洞未变）', () => {
+        if (upload.nonPreStateQueries !== 0) {
+          throw new Failures(
+            `${upload.nonPreStateQueries} 次查询观察到非上传前状态（共 ${upload.concurrentQueries} 次）`,
+          );
+        }
+        if (upload.preStateQueries < 3) {
+          throw new Failures(`仅 ${upload.preStateQueries} 次查询看到上传前状态`);
+        }
+      });
+    }
+
+    if (expectSuccess) {
+      record('合法清单上传返回 HTTP 200', () => {
+        if (upload.status !== 200) {
+          throw new Failures(`状态码 ${upload.status}`);
+        }
+      });
+      record('上传回执逐字节完整返回 HEAD 元数据', () => {
+        if (!upload.headMatches) {
+          throw new Failures('回执中的 head 与归档 HEAD 载荷不一致');
+        }
+        if (!upload.receiptContentLengthOk) {
+          throw new Failures('回执 content-length 与实际字节数不一致');
+        }
+      });
+      record('回执 outcomes 报告区段 published 且 eofReceived', () => {
+        const summary = upload.summary as {
+          outcomes?: Array<{ status: string }>;
+          eofReceived?: boolean;
+        } | null;
+        const outcome = summary?.outcomes?.[0];
+        if (!outcome || outcome.status !== 'published') {
+          throw new Failures(`回执异常: ${JSON.stringify(summary)?.slice(0, 200)}`);
+        }
+        if (summary?.eofReceived !== true || upload.eofReceived !== true) {
+          throw new Failures('回执未报告 EOFA');
+        }
+      });
+
+      // 发布后的元数据与字节
+      const after = await query(baseUrl, SEG_OFFSET, SEG_LENGTH, true);
+      record('完整区段声明范围整体为单帧 data（原子发布）', () => {
         assertFramesContiguous(after.frames, SEG_OFFSET, SEG_LENGTH);
-        if (after.frames.length !== 1) {
-          throw new Failures(`期望单帧，实际 ${after.frames.length} 帧`);
+        if (after.frames.length !== 1 || after.frames[0]!.type !== 'data') {
+          throw new Failures(`帧结构异常: ${JSON.stringify(after.frames)}`);
         }
-        const t = after.frames[0]!.type;
-        if (t !== (expectCorrupt ? 'corrupt' : 'data')) {
-          throw new Failures(`帧类型异常: ${t}`);
+      });
+      const cross = await query(baseUrl, SEG_OFFSET - 4 * BLOCK_SIZE, 8 * BLOCK_SIZE, true);
+      record('范围之外保持空洞，跨界查询帧边界正确', () => {
+        assertFramesContiguous(cross.frames, SEG_OFFSET - 4 * BLOCK_SIZE, 8 * BLOCK_SIZE);
+        if (cross.frames[0]!.type !== 'hole' || cross.frames[0]!.length !== 4 * BLOCK_SIZE) {
+          throw new Failures(`跨界前段异常: ${JSON.stringify(cross.frames[0])}`);
         }
-      },
-    );
-
-    // 4. 声明范围之外照常可读：跨界范围（前段空洞 + 区段起始）
-    const cross = await query(baseUrl, SEG_OFFSET - 4 * BLOCK_SIZE, 8 * BLOCK_SIZE, true);
-    record('范围之外保持空洞，跨界查询帧边界正确', () => {
-      assertFramesContiguous(cross.frames, SEG_OFFSET - 4 * BLOCK_SIZE, 8 * BLOCK_SIZE);
-      if (cross.frames[0]!.type !== 'hole' || cross.frames[0]!.length !== 4 * BLOCK_SIZE) {
-        throw new Failures(`跨界前段异常: ${JSON.stringify(cross.frames[0])}`);
-      }
-      if (cross.frames[1]!.type !== (expectCorrupt ? 'corrupt' : 'data')) {
-        throw new Failures(`跨界后段异常: ${JSON.stringify(cross.frames[1])}`);
-      }
-    });
-
-    if (!expectCorrupt) {
-      // 5a. 好轮：实际字节回读 + 模式抽检（读 32 MiB，避免无谓的全盘 IO）
+        if (cross.frames[1]!.type !== 'data') {
+          throw new Failures(`跨界后段异常: ${JSON.stringify(cross.frames[1])}`);
+        }
+      });
       const dataRes = await query(baseUrl, SEG_OFFSET, 32 * MiB);
       record('好区段回读字节与声明模式一致（抽样逐块校验）', () => {
         if (dataRes.frames.length !== 1 || dataRes.payloads.length !== 1) {
@@ -432,86 +630,78 @@ async function runRound(
         }
         checkBlockPattern(payload, SEG_OFFSET, SEG_OFFSET / BLOCK_SIZE);
       });
-
-      // 5b. 尾部空洞不受影响
       const tail = await query(baseUrl, SEG_OFFSET + SEG_LENGTH, 4 * BLOCK_SIZE, true);
       record('区段之后的磁盘位置仍是空洞', () => {
         if (tail.frames.length !== 1 || tail.frames[0]!.type !== 'hole') {
           throw new Failures(`尾部状态异常: ${JSON.stringify(tail.frames)}`);
         }
       });
+
+      // 后续有效区段照常覆盖磁盘
+      const patchResp = await uploadFile(baseUrl, patchPath);
+      if (!patchResp.ok) {
+        throw new Failures(`补丁上传失败: ${await patchResp.text()}`);
+      }
+      await patchResp.arrayBuffer();
+      const patchMeta = await query(baseUrl, PATCH_OFFSET, PATCH_LENGTH, true);
+      record('后续有效区段发布成功并覆盖补丁范围', () => {
+        if (patchMeta.frames.length !== 1 || patchMeta.frames[0]!.type !== 'data') {
+          throw new Failures(`补丁范围状态异常: ${JSON.stringify(patchMeta.frames)}`);
+        }
+      });
+      const patchData = await query(baseUrl, PATCH_OFFSET, 4 * BLOCK_SIZE);
+      record('补丁字节回读正确（fill=0xAB）', () => {
+        checkBlockFill(patchData.payloads[0]!, 0xab, PATCH_OFFSET);
+      });
     } else {
-      // 5c. 坏轮：损坏范围不返回任何数据字节；相邻有效区域仍可查询
-      if (after.payloads.length !== 0) {
-        throw new Failures('损坏帧不应携带数据字节');
-      }
-      const outside = await query(baseUrl, SEG_OFFSET - 8 * BLOCK_SIZE, 8 * BLOCK_SIZE, true);
-      record('损坏范围之外的空洞照常可查询', () => {
-        if (outside.frames.length !== 1 || outside.frames[0]!.type !== 'hole') {
-          throw new Failures(`范围外状态异常: ${JSON.stringify(outside.frames)}`);
+      record('清单末尾括号不配对时上传返回 HTTP 400', () => {
+        if (upload.status !== 400) {
+          throw new Failures(`状态码 ${upload.status}`);
         }
       });
-      // 损坏范围内的小范围查询同样为 corrupt
-      const inside = await query(baseUrl, SEG_OFFSET + 100 * MiB, 4 * BLOCK_SIZE, true);
-      record('损坏范围内任意小块查询均返回 corrupt', () => {
-        if (inside.frames.length !== 1 || inside.frames[0]!.type !== 'corrupt') {
-          throw new Failures(`损坏区内部状态异常: ${JSON.stringify(inside.frames)}`);
+      const after = await query(baseUrl, SEG_OFFSET, SEG_LENGTH, true);
+      record('失败上传未改变磁盘状态（字节与空洞保留）', () => {
+        if (JSON.stringify(after.frames) !== JSON.stringify(before.frames)) {
+          throw new Failures(
+            `上传前 ${JSON.stringify(before.frames)}，上传后 ${JSON.stringify(after.frames)}`,
+          );
+        }
+      });
+      const patchData = await query(baseUrl, PATCH_OFFSET, 4 * BLOCK_SIZE);
+      record('失败上传后既有补丁字节仍可读且未变', () => {
+        if (patchData.frames.length !== 1 || patchData.frames[0]!.type !== 'data') {
+          throw new Failures(`补丁范围状态异常: ${JSON.stringify(patchData.frames)}`);
+        }
+        checkBlockFill(patchData.payloads[0]!, 0xab, PATCH_OFFSET);
+      });
+      const untouched = await query(baseUrl, SEG_OFFSET, 4 * BLOCK_SIZE, true);
+      record('失败上传后声明范围起始处仍是空洞', () => {
+        if (untouched.frames.length !== 1 || untouched.frames[0]!.type !== 'hole') {
+          throw new Failures(`状态异常: ${JSON.stringify(untouched.frames)}`);
         }
       });
     }
 
-    // 6. 后续有效区段只更新自身覆盖部分
-    const patchResp = await fetch(`${baseUrl}/archive`, {
-      method: 'POST',
-      body: await fileToWebStream(patchPath),
-      headers: { 'content-type': 'application/x-sax1' },
-      duplex: 'half',
-    } as RequestInit);
-    if (!patchResp.ok) {
-      throw new Failures(`补丁上传失败: ${await patchResp.text()}`);
-    }
-    const patchMeta = await query(baseUrl, PATCH_OFFSET, PATCH_LENGTH, true);
-    record('后续有效区段发布成功并覆盖补丁范围', () => {
-      if (patchMeta.frames.length !== 1 || patchMeta.frames[0]!.type !== 'data') {
-        throw new Failures(`补丁范围状态异常: ${JSON.stringify(patchMeta.frames)}`);
-      }
-    });
-    const patchData = await query(baseUrl, PATCH_OFFSET, 4 * BLOCK_SIZE);
-    record('补丁字节回读正确（fill=0xAB）', () => {
-      checkBlockFill(patchData.payloads[0]!, 0xab, PATCH_OFFSET);
-    });
-    const leftOfPatch = await query(
-      baseUrl,
-      PATCH_OFFSET - 4 * BLOCK_SIZE,
-      4 * BLOCK_SIZE,
-      true,
-    );
-    const rightOfPatch = await query(
-      baseUrl,
-      PATCH_OFFSET + PATCH_LENGTH,
-      4 * BLOCK_SIZE,
-      true,
-    );
-    record('补丁范围之外保持上一轮状态（好=data / 坏=corrupt）', () => {
-      const expected = expectCorrupt ? 'corrupt' : 'data';
-      if (leftOfPatch.frames[0]!.type !== expected) {
-        throw new Failures(`补丁左侧异常: ${JSON.stringify(leftOfPatch.frames[0])}`);
-      }
-      if (rightOfPatch.frames[0]!.type !== expected) {
-        throw new Failures(`补丁右侧异常: ${JSON.stringify(rightOfPatch.frames[0])}`);
-      }
-    });
-
-    // 7. 进程峰值 RSS
-    const stats = await (await fetch(`${baseUrl}/stats`)).json() as { peakRssKiB: number };
-    record(`峰值 RSS ≤ 192 MiB（实测 ${(stats.peakRssKiB / 1024).toFixed(1)} MiB）`, () => {
-      if (stats.peakRssKiB > RSS_LIMIT_KIB) {
-        throw new Failures(`峰值 RSS 超限: ${stats.peakRssKiB} KiB`);
-      }
-    });
+    // 峰值 RSS 在服务退出后统一检查（见下方），确保覆盖“启动到退出”全程。
   } finally {
     await stopServer(server);
   }
+  // 服务已退出：读取其 shutdown 事件中报告的最终峰值（VmHWM 单调递增，
+  // 退出时的值即“启动到退出”的峰值）。
+  const peakAtExit = server.peakRss();
+  record(
+    peakAtExit === null
+      ? '峰值 RSS ≤ 192 MiB（实测值缺失）'
+      : `峰值 RSS ≤ 192 MiB（实测 ${(peakAtExit / 1024).toFixed(1)} MiB）`,
+    () => {
+      if (peakAtExit === null) {
+        throw new Failures('未取得服务退出时的峰值 RSS');
+      }
+      if (peakAtExit > RSS_LIMIT_KIB) {
+        throw new Failures(`峰值 RSS 超限: ${peakAtExit} KiB`);
+      }
+    },
+  );
   return checks;
 }
 
@@ -552,30 +742,50 @@ async function main(): Promise<void> {
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
 
-  console.log('生成归档（good / bad-flip / bad-truncate / patch）...');
+  console.log('生成归档（good / bad-unbalanced / patch，HEAD 清单约 224 MiB）...');
   const archives = await generateArchives(workDir);
-  console.log(`  good        : ${archives.good}`);
-  console.log(`  bad-flip    : ${archives.badFlip}`);
-  console.log(`  bad-truncate: ${archives.badTrunc}`);
-  console.log(`  patch       : ${archives.patch}`);
+  console.log(`  good          : ${archives.good}`);
+  console.log(`  bad-unbalanced: ${archives.badUnbalanced}`);
+  console.log(`  patch         : ${archives.patch}`);
 
-  const rounds: Array<{ dir: string; label: string; archive: string; expectCorrupt: boolean }> = [
-    { dir: 'round-1-good', label: '第一轮：完整 288 MiB 区段', archive: archives.good, expectCorrupt: false },
-    { dir: 'round-2-bad-flip', label: '第二轮：末尾校验失败（gzip CRC/ISIZE 不匹配）', archive: archives.badFlip, expectCorrupt: true },
-    { dir: 'round-3-bad-truncate', label: '第三轮：压缩内容提前结束（帧载荷被截断）', archive: archives.badTrunc, expectCorrupt: true },
+  const rounds: Array<{
+    dir: string;
+    label: string;
+    archive: string;
+    expectSuccess: boolean;
+  }> = [
+    {
+      dir: 'round-1-good',
+      label: '第一轮：合法 224 MiB 来源清单 + 288 MiB 区段',
+      archive: archives.good,
+      expectSuccess: true,
+    },
+    {
+      dir: 'round-2-unbalanced',
+      label: '第二轮：清单末尾括号不配对（HTTP 400，磁盘保留）',
+      archive: archives.badUnbalanced,
+      expectSuccess: false,
+    },
   ];
 
   const t0 = Date.now();
   let allOk = true;
   let prev = t0;
   for (const r of rounds) {
-    const checks = await runRound(projectDir, r.dir, r.archive, archives.patch, r.expectCorrupt, workDir);
+    const checks = await runRound(
+      projectDir,
+      r.dir,
+      r.archive,
+      archives.patch,
+      r.expectSuccess,
+      workDir,
+    );
     const now = Date.now();
     allOk = printChecks(`${r.label}（用时 ${((now - prev) / 1000).toFixed(1)}s）`, checks) && allOk;
     prev = now;
   }
   const t1 = Date.now();
-  console.log(`\n三轮总用时（不含 npm install）：${((t1 - t0) / 1000).toFixed(1)}s`);
+  console.log(`\n两轮总用时（不含 npm install）：${((t1 - t0) / 1000).toFixed(1)}s`);
 
   if (!allOk) {
     process.exit(1);

@@ -20,11 +20,12 @@
  */
 
 import { createServer, ServerResponse } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import { Storage } from './storage.js';
+import { IngestSummary, Storage } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -100,9 +101,62 @@ function sendError(res: ServerResponse, err: unknown): void {
   });
 }
 
+/**
+ * 上传回执：`{ "head": <HEAD 原始元数据>, "outcomes": [...], "eofReceived": bool }`。
+ *
+ * HEAD 清单可能高达数百 MiB，故不重新序列化，而是把落盘的原始 UTF-8 字节
+ * 原样拼进回执中部，边读边写回客户端；因此“完整返回 HEAD 中的元数据”且
+ * 服务端内存占用与清单大小无关。响应体大小可精确预知，直接给出 content-length。
+ */
+async function sendIngestReceipt(res: ServerResponse, summary: IngestSummary): Promise<void> {
+  const head = summary.head;
+  const prefixBuf = Buffer.from('{"head":', 'utf8');
+  const suffixStr = `,"outcomes":${JSON.stringify(summary.outcomes)},"eofReceived":${
+    summary.eofReceived ? 'true' : 'false'
+  }}`;
+  const suffixBuf = Buffer.from(suffixStr, 'utf8');
+  const headLength = head ? head.payloadLength : 4; // "null"
+  const contentLength = prefixBuf.length + headLength + suffixBuf.length;
+
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': contentLength,
+    'cache-control': 'no-store',
+  });
+  await writeWithBackpressure(res, prefixBuf);
+  if (head) {
+    const stream = createReadStream(head.spoolPath, { highWaterMark: 128 * 1024 });
+    try {
+      for await (const chunk of stream) {
+        await writeWithBackpressure(res, chunk as Buffer);
+      }
+    } finally {
+      stream.destroy();
+    }
+  } else {
+    await writeWithBackpressure(res, Buffer.from('null', 'utf8'));
+  }
+  await writeWithBackpressure(res, suffixBuf);
+  res.end();
+}
+
 async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<void> {
+  if (res.destroyed) {
+    throw new ProtocolError('客户端在上传回执传输过程中断开');
+  }
   if (!res.write(buf)) {
-    await new Promise<void>((resolve) => res.once('drain', () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      const onDrain = (): void => {
+        res.off('close', onClose);
+        resolve();
+      };
+      const onClose = (): void => {
+        res.off('drain', onDrain);
+        reject(new ProtocolError('客户端在上传回执传输过程中断开'));
+      };
+      res.once('drain', onDrain);
+      res.once('close', onClose);
+    });
   }
 }
 
@@ -184,12 +238,18 @@ async function main(): Promise<void> {
 
     if (req.method === 'POST' && url.pathname === '/archive') {
       void (async () => {
+        let summary: IngestSummary | null = null;
         try {
           const reader = new SaxReader(req);
-          const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          summary = await storage.ingest(reader);
+          await sendIngestReceipt(res, summary);
         } catch (err) {
           sendError(res, err);
+        } finally {
+          // 回执发出后 spool 文件即可删除；出错路径上它可能已被摄入逻辑清理
+          if (summary?.head) {
+            await rm(summary.head.spoolPath, { force: true }).catch(() => undefined);
+          }
         }
       })();
       return;

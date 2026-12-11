@@ -104,12 +104,62 @@ async function writeAll(stream: ReturnType<typeof createWriteStream>, buf: Buffe
   }
 }
 
+/** 生成大号 HEAD 载荷时使用的可压缩但确定性的填充字符。 */
+const HEAD_PAD_CHUNK = Buffer.alloc(256 * 1024, 0x41); // 'A'
+
+/**
+ * 流式写出 HEAD 载荷（不整体构造字符串）。
+ *
+ * 布局为一个 JSON 对象，`provenance` 字段承载大段填充，使清单达到
+ * 指定规模；`--head-unbalanced` 时故意省略顶层对象的右花括号，使
+ * “不配对的括号”只在清单末尾才暴露。
+ */
+async function writeHeadPayload(
+  archive: ReturnType<typeof createWriteStream>,
+  diskSize: number,
+  specs: SegSpec[],
+  padBytes: number,
+  unbalanced: boolean,
+): Promise<number> {
+  // 由于 pad 内容全是 ASCII，字节数即字符数；先精确计算总长度。
+  const prefix = Buffer.from(
+    JSON.stringify({
+      format: 'SAX1',
+      diskSize,
+      blockSize: BLOCK_SIZE,
+      createdAt: '1970-01-01T00:00:00.000Z',
+      segments: specs.map((s) => ({
+        offset: s.offset,
+        expandedLength: s.length,
+        kind: s.kind,
+      })),
+    }).replace(/\}$/, `,"provenance":"`),
+    'utf8',
+  );
+  const suffix = Buffer.from(unbalanced ? '' : '"}', 'utf8');
+  const total = prefix.length + padBytes + suffix.length;
+  await writeAll(archive, buildHeader(FRAME_HEAD, 0, 0, total));
+  await writeAll(archive, prefix);
+  let remaining = padBytes;
+  while (remaining > 0) {
+    const n = Math.min(remaining, HEAD_PAD_CHUNK.length);
+    await writeAll(archive, n === HEAD_PAD_CHUNK.length ? HEAD_PAD_CHUNK : HEAD_PAD_CHUNK.subarray(0, n));
+    remaining -= n;
+  }
+  if (suffix.length > 0) {
+    await writeAll(archive, suffix);
+  }
+  return total;
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   let out = '';
   let diskSize = 0;
   let bad: 'flip' | 'truncate' | null = null;
   let gzipLevel = 1;
+  let headPad = 0;
+  let headUnbalanced = false;
   const specs: SegSpec[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -135,6 +185,10 @@ async function main(): Promise<void> {
       bad = v;
     } else if (key === '--gzip-level') {
       gzipLevel = Number(next());
+    } else if (key === '--head-pad') {
+      headPad = parseSize(next());
+    } else if (key === '--head-unbalanced') {
+      headUnbalanced = true;
     } else {
       throw new Error(`未知参数: ${key}`);
     }
@@ -145,22 +199,13 @@ async function main(): Promise<void> {
 
   const workDir = dirname(out);
   const archive = createWriteStream(out);
-  const headPayload = Buffer.from(
-    JSON.stringify({
-      format: 'SAX1',
-      diskSize,
-      blockSize: BLOCK_SIZE,
-      createdAt: new Date().toISOString(),
-      segments: specs.map((s) => ({
-        offset: s.offset,
-        expandedLength: s.length,
-        kind: s.kind,
-      })),
-    }),
-    'utf8',
+  const headPayloadLength = await writeHeadPayload(
+    archive,
+    diskSize,
+    specs,
+    headPad,
+    headUnbalanced,
   );
-  await writeAll(archive, buildHeader(FRAME_HEAD, 0, 0, headPayload.length));
-  await writeAll(archive, headPayload);
 
   for (let i = 0; i < specs.length; i++) {
     const spec = specs[i]!;
@@ -216,8 +261,10 @@ async function main(): Promise<void> {
       event: 'archive-generated',
       out,
       diskSize,
+      headPayloadLength,
       segments: specs,
       bad,
+      headUnbalanced,
     }),
   );
 }
