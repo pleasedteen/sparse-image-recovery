@@ -46,6 +46,33 @@ export function publishRange(
   return { blocks, segmentId };
 }
 
+/** 一次发布要写入的单个片段范围（value 为区段 id 或 STATE_CORRUPT）。 */
+export interface PendingRange {
+  offset: number;
+  expandedLength: number;
+  value: number;
+}
+
+/**
+ * 基于父版本一次性发布整组片段：只复制一份数组，按送达顺序依次 fill
+ * 每个片段的声明范围。重叠位置由后片（数组中靠后的条目）覆盖——这正是
+ * “重叠处以后片为准”。组内任何片段都不会单独暴露给查询：本函数返回前
+ * currentVersion 指针始终指向父版本，发布则是单次原子切换。
+ */
+export function publishRanges(
+  parent: BlockMapVersion,
+  segmentId: number,
+  ranges: PendingRange[],
+): BlockMapVersion {
+  const blocks = new Int32Array(parent.blocks);
+  for (const range of ranges) {
+    const firstBlock = range.offset / BLOCK_SIZE;
+    const blockCount = range.expandedLength / BLOCK_SIZE;
+    blocks.fill(range.value, firstBlock, firstBlock + blockCount);
+  }
+  return { blocks, segmentId };
+}
+
 export function blockState(version: BlockMapVersion, blockIndex: number): number {
   return version.blocks[blockIndex] ?? STATE_HOLE;
 }
