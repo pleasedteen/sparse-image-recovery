@@ -8,7 +8,9 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "gen": "node dist/generate.js",
-    "replay": "npm run build && node dist/replay.js"
+    "replay": "npm run build && node dist/replay.js",
+    "verify": "npm run build && node dist/verify-head.js",
+    "test": "npm run verify"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

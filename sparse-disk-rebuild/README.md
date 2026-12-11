@@ -25,6 +25,37 @@ npm run replay
 
 每轮都包含“一路慢速上传、另一路在上传结束前反复查询”的并发验收，以及发布后的数据回读、损坏/空洞语义、跨界查询、补丁区段局部覆盖和峰值 RSS 检查。本机实测三轮总用时约 8 秒（不含 `npm install`），36 项检查全部通过，峰值 RSS 约 166 MiB。
 
+## 224 MiB HEAD 清单 · 两种输入对照（交付命令）
+
+任务场景：有些归档的 **HEAD 帧携带 224 MiB 的采集明细 JSON**。合法清单必须能**从上传回执中完整读回**；上传尚未结束时，镜像中已发布的后续区段仍须可并发查询；若清单**只有最后一个字节写错**，上传必须返回**格式错误（HTTP 400）**，且**镜像保留原有内容**。两种输入由**同一个服务进程**处理，从启动到退出峰值 RSS ≤ 192 MiB，对照在 **80 秒**内跑完。
+
+一条本地命令：
+
+```bash
+cd /workspace/sparse-disk-rebuild
+npm install        # 首次安装依赖（本机约 3 秒；已安装可跳过）
+npm run verify      # = npm run build && node dist/verify-head.js
+# 或直接执行包装脚本：./verify.sh（缺 node_modules 时自动 npm install）
+```
+
+`npm run verify`（`src/verify-head.ts`）自包含地完成对照，退出码 0 表示全部检查通过：
+
+1. 生成 `seed.sax1`（磁盘 64 MiB 处 8 MiB `fill=0xAB` 基线区段，代表“原有镜像”）与 `good-head.sax1`（HEAD 载荷**恰好 224 MiB** 的合法确定性“采集明细”JSON，其后在 96 MiB 处带一个 8 MiB `fill=0xCD` 后续区段）；再整文件复制出 `bad-head.sax1`，仅把 HEAD 清单最后一个字节 `0x7d`（`}`）异或为 `0x82`，并用 1 MiB 分块流式比对断言两文件**全文件唯一差异**就在 HEAD 末字节偏移。
+2. 全程只启动**一个**服务进程（`dist/server.js --port 0`，独立 `verify-work/server-data`，附加 `--max-old-space-size=96`，可用 `SERVER_OLD_SPACE_MB` 覆盖）。
+3. 先上传基线并全量回读 8 MiB `0xAB`；随后以 4 ms / 256 KiB 节流慢速上传合法输入，另一路在上传结束前并发查询数百轮：基线区段始终返回单帧 `data(segmentId=1)`，合法输入自带区段在发布前全部观测为单帧 `hole`。
+4. 合法上传使用 `POST /archive?receipt=1` 获取 **RCP1 流式回执**：解析回执头后，把随后的 224 MiB 清单字节流式计算 SHA-256，与归档内 HEAD 区哈希、回执头声明哈希做三方一致核对，并校验长度恰为 `224 MiB`、`diskSize` 一致——即清单从回执中**完整读回**。
+5. 全速上传末字节损坏的 `bad-head.sax1`，断言返回 **HTTP 400** 且错误信息指明 HEAD 清单 JSON 格式问题（流式校验器在末字节处拒绝）。
+6. 坏上传之后回查镜像：基线区段仍为 `data/segmentId=1` 且字节仍为 `0xAB`；合法输入发布的区段仍为 `data/segmentId=2` 且字节仍为 `0xCD`——坏 HEAD 在任何 SEGM 处理之前被拒，块映射与既有镜像原样保留。
+7. 从 `/stats` 与 SIGTERM 退出日志双路采集服务进程 `process.resourceUsage().maxRSS`，断言 ≤ 192 MiB；脚本自带 80 s 总用时闸门，超时即失败。
+
+本机 8 核容器实测：**19 项检查全部通过，脚本总用时约 25–28 s（远低于 80 s），服务进程峰值 RSS 约 141 MiB**；即使不给服务加 `--max-old-space-size` 直接启动并跑同一组输入，峰值 RSS 也约 150 MiB。产物留在 `verify-work/`（已 gitignore），便于人工复查。
+
+### 超大 HEAD 的内存保证
+
+- HEAD 载荷 ≤ 4 MiB 时沿用 `Buffer + JSON.parse` 快路径（行为与旧版一致）；超过阈值时进入全流式路径：32 KiB 分块穿过 `StreamingJsonValidator`（常数内存的 JSON 语法状态机，同时抽取顶层 `diskSize`）、`SHA-256` 与清单落盘文件，任何语法错误（含末字节改写）都转成 `ProtocolError → 400`，且发生在首个 SEGM 处理之前。
+- 原始 HEAD 字节落为 `data-dir/head-<id>.manifest` 不可变产物；RCP1 回执通过 `createReadStream` 定长切片把清单流式写回响应，任何时刻内存中只有小块。
+- `SaxReader` 改为 flowing 模式的有界队列 + 高/低水位迟滞背压（256 KiB 暂停 / 64 KiB 恢复）：上游全速发送、下游磁盘或解压阻塞时，队列也不会按归档体积增长（修复了旧 `'readable'`+`read()` 模型在写盘反压下队列可堆积数百 MiB 的问题）。
+
 ## 归档格式 SAX1（自定义）
 
 小端序，由一串帧组成。每帧 = 64 字节定长帧头 + 帧头声明长度的载荷。
@@ -61,6 +92,14 @@ node dist/generate.js --out bad-truncate.sax1 --disk-size 512MiB \
 # 固定字节填充的小补丁区段（fill 取十进制字节值，171 = 0xAB）
 node dist/generate.js --out patch.sax1 --disk-size 512MiB \
   --seg 80MiB:8MiB:fill:171
+
+# 224 MiB HEAD 采集明细清单（HEAD 载荷恰好 224*1024*1024 字节的合法 JSON）
+node dist/generate.js --out good-head.sax1 --disk-size 512MiB \
+  --head-detail 224 --seg 96MiB:8MiB:fill:205
+
+# 同一大清单，仅把 HEAD 清单最后一个字节异或翻转（生成后可直接对照）
+node dist/generate.js --out bad-head.sax1 --disk-size 512MiB \
+  --head-detail 224 --seg 96MiB:8MiB:fill:205 --bad head-last
 ```
 
 ## HTTP 接口
@@ -70,7 +109,7 @@ node dist/generate.js --out patch.sax1 --disk-size 512MiB \
 | `GET /health` | 存活探测，返回 `{"ok":true}` |
 | `GET /stats` | 计数器与进程峰值 RSS（`peakRssKiB`，取自 `process.resourceUsage().maxRSS`） |
 | `GET /range?offset=<n>&length=<n>[&metadata=1]` | 任意范围查询，参数必须 4096 对齐；`metadata=1` 只返回清单不返回数据字节 |
-| `POST /archive` | 以请求体流式上传一个 SAX1 归档，响应为每区段的处理结果 JSON |
+| `POST /archive[?receipt=1]` | 以请求体流式上传一个 SAX1 归档；默认响应为每区段的处理结果 JSON；`receipt=1` 返回 RCP1 流式回执（回执头 JSON + 原始 HEAD 清单字节），用于把超大清单从回执完整读回 |
 
 ### RDR1 查询响应（二进制，小端序）
 
@@ -100,6 +139,29 @@ manifest 形如：
 - 帧按磁盘偏移连续排列，覆盖整个查询范围；`hole`/`corrupt` 帧不占数据字节。
 - `dataIncluded:false`（即 `metadata=1`）时响应在 manifest 后立即结束。
 - 同一状态的相邻块会合并为一个帧。
+
+### RCP1 上传回执（`POST /archive?receipt=1`）
+
+```
++----------+--------------------------------+----------------------------------+
+| 4 魔数   | 4 回执头长度（u32 LE）          | UTF-8 JSON 回执头                |
+| 'RCP1'   |                                | 随后拼接 HEAD 帧的原始清单字节    |
++----------+--------------------------------+----------------------------------+
+```
+
+回执头形如：
+
+```json
+{
+  "protocol": "RCP1",
+  "ok": true,
+  "eofReceived": true,
+  "outcomes": [ { "segmentId": 1, "offset": 100663296, "expandedLength": 8388608, "status": "published" } ],
+  "manifest": { "length": 234881024, "sha256": "<HEAD 载荷 SHA-256>", "contentType": "application/json; charset=utf-8", "diskSize": 536870912 }
+}
+```
+
+回执头之后的字节**逐字节等于 HEAD 帧载荷**（即完整清单原文，可能长达 224 MiB），由服务端从不可变清单文件流式切片写出；客户端可用 `manifest.length` 与 `manifest.sha256` 校验完整读回。HEAD 清单 JSON 非法时不产生 RCP1，而是返回 `400 {"error":"HEAD 清单不是合法 JSON：…"}`，且不发布任何帧。
 
 ### 手动联调示例
 
@@ -138,13 +200,16 @@ curl -s http://127.0.0.1:8080/stats
 
 ```
 src/
-  format.ts     SAX1 帧头编解码、对齐校验、确定性测试数据模式
-  blockmap.ts   三态块映射、不可变版本发布
-  sax-reader.ts 请求体流式帧读取器（背压 + 帧边界）
-  storage.ts    解压落盘、校验失败标损、原子发布、快照范围查询
-  server.ts     HTTP 服务与 RDR1 响应编码
-  generate.ts   本地归档生成器（含 flip / truncate 两种损坏模式）
-  replay.ts     三轮对照重放验收器（并发查询、语义断言、RSS 采集）
+  format.ts         SAX1 帧头编解码、对齐校验、确定性测试数据模式
+  blockmap.ts       三态块映射、不可变版本发布
+  sax-reader.ts     请求体流式帧读取器（有界队列 + 高低水位背压 + 帧边界）
+  head-manifest.ts  超大 HEAD 清单的常数内存流式 JSON 校验器
+  storage.ts        解压落盘、HEAD 流式校验/落盘/回执产物、校验失败标损、原子发布、快照范围查询
+  server.ts         HTTP 服务、RDR1 响应编码与 RCP1 流式上传回执
+  generate.ts       本地归档生成器（含 flip / truncate / head-last 与 --head-detail 大清单）
+  replay.ts         三轮对照重放验收器（并发查询、语义断言、RSS 采集）
+  verify-head.ts    224 MiB HEAD 两种输入对照验收器（单进程、80s 闸门、RSS 断言）
+verify.sh           `npm run verify` 的薄包装（缺依赖时自动 npm install）
 ```
 
 ## 说明与限制

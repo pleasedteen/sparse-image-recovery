@@ -20,11 +20,12 @@
  */
 
 import { createServer, ServerResponse } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import { Storage } from './storage.js';
+import { Storage, IngestSummary } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -106,6 +107,54 @@ async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<
   }
 }
 
+/**
+ * 发送 RCP1 流式上传回执：
+ *
+ *   0..3  'RCP1'
+ *   4..7  回执头 JSON 字节长度（u32 LE）
+ *   8..   UTF-8 JSON 回执头（ok / outcomes / manifest 描述符）
+ *   随后  原始 HEAD 清单的全部字节（从不可变清单文件定长流式切片）
+ *
+ * 清单字节不经过任何整段缓冲：224 MiB 清单也只以 128 KiB 小块穿过响应。
+ */
+async function sendRcp1Receipt(res: ServerResponse, summary: IngestSummary): Promise<void> {
+  const artifact = summary.headArtifact;
+  if (!artifact) {
+    throw new Error('缺少 HEAD 清单产物，无法生成 RCP1 回执');
+  }
+  const header = Buffer.from(
+    JSON.stringify({
+      protocol: 'RCP1',
+      ok: true,
+      eofReceived: summary.eofReceived,
+      outcomes: summary.outcomes,
+      manifest: {
+        length: artifact.length,
+        sha256: artifact.sha256,
+        contentType: 'application/json; charset=utf-8',
+        ...(artifact.diskSize !== undefined ? { diskSize: artifact.diskSize } : {}),
+      },
+    }),
+    'utf8',
+  );
+  const prefix = Buffer.alloc(8);
+  prefix.write('RCP1', 0, 'ascii');
+  prefix.writeUInt32LE(header.length, 4);
+
+  res.writeHead(200, {
+    'content-type': 'application/x-rcp1',
+    'cache-control': 'no-store',
+  });
+  await writeWithBackpressure(res, prefix);
+  await writeWithBackpressure(res, header);
+
+  const stream = createReadStream(artifact.path, { highWaterMark: 128 * 1024 });
+  for await (const chunk of stream) {
+    await writeWithBackpressure(res, chunk as Buffer);
+  }
+  res.end();
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   await rm(args.dataDir, { recursive: true, force: true });
@@ -185,11 +234,28 @@ async function main(): Promise<void> {
     if (req.method === 'POST' && url.pathname === '/archive') {
       void (async () => {
         try {
+          const receiptMode =
+            url.searchParams.get('receipt') === '1' ||
+            url.searchParams.get('receipt') === 'rcp1' ||
+            (req.headers.accept ?? '').includes('application/x-rcp1');
           const reader = new SaxReader(req);
           const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          if (receiptMode) {
+            await sendRcp1Receipt(res, summary);
+          } else {
+            sendJson(res, 200, summary);
+          }
         } catch (err) {
           sendError(res, err);
+          // HEAD 在帧首校验失败时请求体可能尚有未读尾部；响应落盘后销毁
+          // 该连接，避免悬挂的 keep-alive 套接字（验收客户端会取消上传流）。
+          res.once('finish', () => {
+            try {
+              req.destroy();
+            } catch {
+              /* 忽略销毁竞态 */
+            }
+          });
         }
       })();
       return;

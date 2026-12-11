@@ -1,9 +1,12 @@
 /**
  * SAX1 流式读取器。
  *
- * 直接消费 Node 的 IncomingMessage：内部维护一个小缓冲队列，数据不足
- * 时 await 上游；队列积压超过 QUEUE_HIGH_WATER 时暂停 socket，消费后
- * 恢复，保证慢查询/慢磁盘不会把整个归档缓冲进内存。
+ * 直接消费 Node 的 IncomingMessage（或任意 Node Readable）：内部维护一个
+ * 有界缓冲队列，数据以 flowing 模式的 'data' 事件入队；队列积压超过
+ * QUEUE_HIGH_WATER 时 pause 上游，消费到 QUEUE_LOW_WATER 以下再 resume
+ * （迟滞阈值避免反复抖动）。这样无论上游发送多快、下游磁盘/解压多慢，
+ * 内存中只有高水位附近的小块数据——224 MiB HEAD 也不会把整个请求体
+ * 堆积在进程内存里。
  *
  * 用法：
  *   const reader = new SaxReader(req);
@@ -24,7 +27,10 @@ import {
   parseHeader,
 } from './format.js';
 
-const QUEUE_HIGH_WATER = 128 * 1024;
+/** 队列高水位：达到后暂停上游。 */
+const QUEUE_HIGH_WATER = 256 * 1024;
+/** 队列低水位：消费到该值以下才恢复上游（迟滞，防止 pause/resume 抖动）。 */
+const QUEUE_LOW_WATER = 64 * 1024;
 
 interface Waiter {
   size: number;
@@ -37,28 +43,33 @@ export class SaxReader {
   private readonly queue: Buffer[] = [];
   private queuedBytes = 0;
   private finished = false;
+  private failure: Error | null = null;
   private pending: Waiter | null = null;
+  private sourcePaused = false;
 
   constructor(stream: Readable) {
     this.stream = stream;
-    this.stream.on('error', (err) => this.fail(err));
+    // 以 flowing 模式消费：'data' 事件是标准背压点，pause()/resume()
+    // 能可靠地作用于 socket / 文件流。
+    this.stream.on('data', (chunk: Buffer | string) => {
+      this.enqueue(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
     this.stream.on('end', () => {
       this.finished = true;
+      // 仅当没有排队字节且有等待者时，才是“帧传输中途结束”。
       if (this.pending && this.queuedBytes === 0) {
         const waiter = this.pending;
         this.pending = null;
         waiter.reject(new ProtocolError('归档连接在帧传输中途结束'));
       }
     });
-    this.stream.on('readable', () => this.drain());
+    this.stream.on('error', (err: Error) => this.fail(err));
   }
 
-  private drain(): void {
-    let chunk: Buffer | null;
-    while ((chunk = this.stream.read() as Buffer | null) !== null) {
-      this.queue.push(chunk);
-      this.queuedBytes += chunk.length;
-    }
+  /** 入队一个数据块，并在可能时满足正在等待精确字节的读取者。 */
+  private enqueue(chunk: Buffer): void {
+    this.queue.push(chunk);
+    this.queuedBytes += chunk.length;
     if (this.pending && this.queuedBytes > 0) {
       const waiter = this.pending;
       this.pending = null;
@@ -68,15 +79,19 @@ export class SaxReader {
     this.applyBackpressure();
   }
 
+  /** 依据队列字节数对上游施加迟滞背压。 */
   private applyBackpressure(): void {
-    if (this.queuedBytes >= QUEUE_HIGH_WATER) {
+    if (!this.sourcePaused && this.queuedBytes >= QUEUE_HIGH_WATER) {
+      this.sourcePaused = true;
       this.stream.pause();
-    } else {
+    } else if (this.sourcePaused && this.queuedBytes <= QUEUE_LOW_WATER) {
+      this.sourcePaused = false;
       this.stream.resume();
     }
   }
 
   private fail(err: Error): void {
+    this.failure = err;
     if (this.pending) {
       const waiter = this.pending;
       this.pending = null;
@@ -118,19 +133,22 @@ export class SaxReader {
     return out;
   }
 
-  /** 读取至多 max 字节的一个数据块（至少 1 字节，除非流结束）。 */
+  /** 读取至多 max 字节的一个数据块（至少 1 字节，除非流结束/出错）。 */
   private readSome(max: number): Promise<Buffer> {
+    if (this.failure) {
+      return Promise.reject(this.failure);
+    }
     if (this.queuedBytes > 0) {
       const n = Math.min(max, this.queuedBytes);
+      const buf = this.takeFromQueue(n);
       this.applyBackpressure();
-      return Promise.resolve(this.takeFromQueue(n));
+      return Promise.resolve(buf);
     }
     if (this.finished) {
       return Promise.reject(new ProtocolError('归档连接在帧传输中途结束'));
     }
     return new Promise<Buffer>((resolve, reject) => {
       this.pending = { size: max, resolve, reject };
-      this.stream.resume();
     });
   }
 
@@ -146,7 +164,6 @@ export class SaxReader {
       parts.push(buf);
       remaining -= buf.length;
     }
-    this.applyBackpressure();
     return parts.length === 1 ? parts[0]! : Buffer.concat(parts, n);
   }
 
@@ -155,7 +172,7 @@ export class SaxReader {
    * 返回 null。
    */
   async nextHeader(): Promise<FrameHeader | null> {
-    if (this.finished && this.queuedBytes === 0) {
+    if (this.finished && this.queuedBytes === 0 && !this.pending) {
       return null;
     }
     let buf: Buffer;
@@ -170,14 +187,15 @@ export class SaxReader {
     return parseHeader(buf);
   }
 
-  /** 一次性读取较短载荷（HEAD 的 JSON 元数据）。 */
+  /** 一次性读取较短载荷（HEAD 的 JSON 元数据，仅限小清单快路径）。 */
   async take(n: number): Promise<Buffer> {
     return this.readExact(n);
   }
 
   /**
-   * 异步生成当前 SEGM 帧的压缩载荷块。调用方必须把生成器跑完，
-   * 即使解压中途报错也要 drain 剩余字节，帧边界才能保持正确。
+   * 异步生成当前 SEGM/HEAD 帧的载荷块（每块至多 32 KiB）。调用方必须把
+   * 生成器跑完，即使解压/校验中途报错也要 drain 剩余字节，帧边界才不会
+   * 错位。队列背压由本类统一保证，调用方按自身节奏消费即可。
    */
   async *payload(total: number): AsyncGenerator<Buffer, void, void> {
     let remaining = total;

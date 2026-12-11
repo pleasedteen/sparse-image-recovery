@@ -13,10 +13,12 @@
  */
 
 import { createGunzip } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { once } from 'node:events';
 import { join } from 'node:path';
+import type { WriteStream } from 'node:fs';
 import type { Readable } from 'node:stream';
 import {
   BLOCK_SIZE,
@@ -28,6 +30,7 @@ import {
   assertAligned,
 } from './format.js';
 import { SaxReader } from './sax-reader.js';
+import { StreamingJsonValidator, JsonFormatError } from './head-manifest.js';
 import {
   BlockMapVersion,
   STATE_CORRUPT,
@@ -35,6 +38,9 @@ import {
   createInitialVersion,
   publishRange,
 } from './blockmap.js';
+
+/** HEAD 载荷不超过该值时沿用 Buffer + JSON.parse 的快路径（保持旧行为）。 */
+const HEAD_INLINE_LIMIT = 4 * 1024 * 1024;
 
 export interface SegmentRecord {
   id: number;
@@ -51,8 +57,18 @@ export interface SegmentOutcome {
   reason?: string;
 }
 
+export interface HeadArtifact {
+  /** 原始 HEAD 清单字节在磁盘上的不可变副本（供回执流式读回） */
+  path: string;
+  length: number;
+  sha256: string;
+  diskSize?: number;
+}
+
 export interface IngestSummary {
   head: Record<string, unknown> | null;
+  /** 大清单走流式路径时，head 只含描述符；原始字节通过 headArtifact 回读 */
+  headArtifact: HeadArtifact | null;
   outcomes: SegmentOutcome[];
   eofReceived: boolean;
 }
@@ -85,6 +101,7 @@ export class Storage {
   private currentVersion: BlockMapVersion;
   private readonly segments = new Map<number, SegmentRecord>();
   private nextSegmentId = 0;
+  private nextHeadId = 0;
   private ingestMutex: Promise<unknown> = Promise.resolve();
   private published = 0;
   private corrupted = 0;
@@ -105,7 +122,12 @@ export class Storage {
   }
 
   private async doIngest(reader: SaxReader): Promise<IngestSummary> {
-    const summary: IngestSummary = { head: null, outcomes: [], eofReceived: false };
+    const summary: IngestSummary = {
+      head: null,
+      headArtifact: null,
+      outcomes: [],
+      eofReceived: false,
+    };
 
     const first = await reader.nextHeader();
     if (first === null) {
@@ -114,19 +136,7 @@ export class Storage {
     if (first.type !== FRAME_HEAD) {
       throw new ProtocolError('归档第一帧必须是 HEAD');
     }
-    const headBuf = await reader.take(first.payloadLength);
-    let head: Record<string, unknown>;
-    try {
-      head = JSON.parse(headBuf.toString('utf8'));
-    } catch {
-      throw new ProtocolError('HEAD 元数据不是合法 JSON');
-    }
-    if (typeof head.diskSize === 'number' && head.diskSize !== this.diskSize) {
-      throw new ProtocolError(
-        `HEAD 声明 diskSize=${head.diskSize} 与服务端 ${this.diskSize} 不一致`,
-      );
-    }
-    summary.head = head;
+    await this.consumeHead(reader, first, summary);
 
     for (;;) {
       const frame = await reader.nextHeader();
@@ -146,6 +156,114 @@ export class Storage {
       summary.outcomes.push(await this.processSegment(reader, frame));
     }
     return summary;
+  }
+
+  /**
+   * 消费 HEAD 帧载荷。
+   *
+   * 小清单走 Buffer + JSON.parse（行为与旧版完全一致，解析后的对象进入
+   * JSON 回执）；超大清单（如 224 MiB 采集明细）全程分块：喂给流式 JSON
+   * 校验器、累计 SHA-256、同时落盘为不可变清单文件，内存中只有小块。
+   * 任何 JSON 语法错误（包括“只有最后一个字节写错”）都抛 ProtocolError，
+   * 此时尚未处理任何 SEGM，块映射与既有镜像内容原样保留。
+   */
+  private async consumeHead(
+    reader: SaxReader,
+    header: FrameHeader,
+    summary: IngestSummary,
+  ): Promise<void> {
+    const length = header.payloadLength;
+
+    if (length <= HEAD_INLINE_LIMIT) {
+      const headBuf = await reader.take(length);
+      let head: Record<string, unknown>;
+      try {
+        head = JSON.parse(headBuf.toString('utf8')) as Record<string, unknown>;
+      } catch (err) {
+        throw new ProtocolError(
+          `HEAD 清单不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (typeof head.diskSize === 'number' && head.diskSize !== this.diskSize) {
+        throw new ProtocolError(
+          `HEAD 声明 diskSize=${head.diskSize} 与服务端 ${this.diskSize} 不一致`,
+        );
+      }
+      summary.head = head;
+      const sha256 = createHash('sha256').update(headBuf).digest('hex');
+      summary.headArtifact = await this.persistHeadArtifact(headBuf, length, sha256);
+      return;
+    }
+
+    const id = ++this.nextHeadId;
+    const tmpPath = join(this.root, `head-${id}.manifest.tmp`);
+    const finalPath = join(this.root, `head-${id}.manifest`);
+    const out = createWriteStream(tmpPath, { highWaterMark: 128 * 1024 });
+    const hash = createHash('sha256');
+    const validator = new StreamingJsonValidator();
+    let received = 0;
+
+    try {
+      for await (const chunk of reader.payload(length)) {
+        received += chunk.length;
+        hash.update(chunk);
+        // 先校验再落盘：末字节错误会在这里抛出，临时文件随后删除。
+        validator.feed(chunk);
+        await writeChunkWithBackpressure(out, chunk);
+      }
+      validator.finish();
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      if (err instanceof ProtocolError) {
+        throw err;
+      }
+      if (err instanceof JsonFormatError) {
+        throw new ProtocolError(`HEAD 清单不是合法 JSON：${err.message}`);
+      }
+      throw new ProtocolError(
+        `HEAD 清单读取失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (received !== length) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw new ProtocolError(`HEAD 载荷长度不符：声明 ${length}，实收 ${received}`);
+    }
+
+    await endWriteStream(out);
+    await rename(tmpPath, finalPath);
+
+    const diskSize = validator.diskSize;
+    if (typeof diskSize === 'number' && diskSize !== this.diskSize) {
+      throw new ProtocolError(
+        `HEAD 声明 diskSize=${diskSize} 与服务端 ${this.diskSize} 不一致`,
+      );
+    }
+
+    const sha256 = hash.digest('hex');
+    summary.head = {
+      format: 'SAX1',
+      manifestLength: length,
+      sha256,
+      validatedJson: true,
+      ...(diskSize !== undefined ? { diskSize } : {}),
+    };
+    summary.headArtifact = { path: finalPath, length, sha256, diskSize };
+  }
+
+  private async persistHeadArtifact(
+    data: Buffer,
+    length: number,
+    sha256: string,
+  ): Promise<HeadArtifact> {
+    const id = ++this.nextHeadId;
+    const finalPath = join(this.root, `head-${id}.manifest`);
+    await new Promise<void>((resolve, reject) => {
+      const out = createWriteStream(finalPath, { highWaterMark: 128 * 1024 });
+      out.on('error', reject);
+      out.end(data, () => resolve());
+    });
+    return { path: finalPath, length, sha256 };
   }
 
   private validateRange(header: FrameHeader): void {
@@ -381,4 +499,37 @@ export class Storage {
       peakRssKiB: process.resourceUsage().maxRSS,
     };
   }
+}
+
+/** 写入一个块并在写缓冲满时等待 drain，把磁盘反压传回上传链路。 */
+async function writeChunkWithBackpressure(out: WriteStream, chunk: Buffer): Promise<void> {
+  if (out.destroyed) {
+    throw new Error('HEAD 清单文件写入流已关闭');
+  }
+  if (out.write(chunk)) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      out.removeListener('drain', onDrain);
+      out.removeListener('error', onError);
+    };
+    const onDrain = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error): void => {
+      cleanup();
+      reject(err);
+    };
+    out.once('drain', onDrain);
+    out.once('error', onError);
+  });
+}
+
+function endWriteStream(out: WriteStream): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    out.once('error', reject);
+    out.end(() => resolve());
+  });
 }
