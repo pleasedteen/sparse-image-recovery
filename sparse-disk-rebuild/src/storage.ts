@@ -13,7 +13,7 @@
  */
 
 import { createGunzip } from 'node:zlib';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream, readFileSync } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { once } from 'node:events';
 import { join } from 'node:path';
@@ -27,6 +27,7 @@ import {
   ProtocolError,
   assertAligned,
 } from './format.js';
+import { HeadJsonInfo, HeadJsonValidator } from './head-json.js';
 import { SaxReader } from './sax-reader.js';
 import {
   BlockMapVersion,
@@ -35,6 +36,9 @@ import {
   createInitialVersion,
   publishRange,
 } from './blockmap.js';
+
+/** 单个 HEAD 清单的允许上限。仅作拒绝荒谬输入的保护，不参与常规内存预算。 */
+const MAX_HEAD_PAYLOAD = 1024 * 1024 * 1024;
 
 export interface SegmentRecord {
   id: number;
@@ -51,10 +55,65 @@ export interface SegmentOutcome {
   reason?: string;
 }
 
+/**
+ * HEAD 回执：元数据不在内存中展开，而是原样引用落盘的清单文件，
+ * 逐字节回显给调用方（与上传的清单完全一致）。
+ */
+export interface HeadEcho {
+  /** 清单文件路径（本次 ingest 的临时文件，由调用方负责清理） */
+  path: string;
+  /** 清单字节数 */
+  byteLength: number;
+  /** 顶层 diskSize（若清单中有数值该字段） */
+  diskSize: number | null;
+}
+
 export interface IngestSummary {
-  head: Record<string, unknown> | null;
+  head: HeadEcho | null;
   outcomes: SegmentOutcome[];
   eofReceived: boolean;
+}
+
+/**
+ * 摄入阶段的输入错误：请求报文本身不合法。服务端不改动镜像，连接可以
+ * 继续复用；路由层把它映射为 400。
+ */
+export class InputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InputError';
+  }
+}
+
+function asInputError(err: unknown): InputError {
+  if (err instanceof InputError) {
+    return err;
+  }
+  if (err instanceof ProtocolError) {
+    return new InputError(err.message);
+  }
+  return new InputError(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * 本进程的峰值 RSS（KiB）。
+ *
+ * 不能用 process.resourceUsage().maxRSS：Linux 上 ru_maxrss 会跨 execve
+ * 继承父进程的高水位，短命的子进程会“继承”父进程历史峰值，测出的数字
+ * 与本进程无关。这里读取 /proc/self/status 的 VmHWM（内核维护的本进程
+ * 真实最高驻留集），拿不到时退回 maxRSS。
+ */
+function peakResidentKiB(): number {
+  try {
+    const status = readFileSync('/proc/self/status', 'utf8');
+    const m = /^VmHWM:\s+(\d+)\s+kB$/m.exec(status);
+    if (m) {
+      return Number(m[1]);
+    }
+  } catch {
+    /* 非 Linux 或 /proc 不可用：退回 ru_maxrss */
+  }
+  return process.resourceUsage().maxRSS;
 }
 
 export type RangeFrame =
@@ -85,6 +144,7 @@ export class Storage {
   private currentVersion: BlockMapVersion;
   private readonly segments = new Map<number, SegmentRecord>();
   private nextSegmentId = 0;
+  private nextHeadId = 0;
   private ingestMutex: Promise<unknown> = Promise.resolve();
   private published = 0;
   private corrupted = 0;
@@ -97,9 +157,22 @@ export class Storage {
     this.currentVersion = createInitialVersion(diskSize / BLOCK_SIZE);
   }
 
-  /** 串行化归档摄入，保证多个上传连接的帧顺序确定。 */
+  /**
+   * 串行化归档摄入，保证多个上传连接的帧顺序确定。
+   *
+   * 摄入期间出现的任何协议/输入错误都在这里统一折叠成 InputError，
+   * 并且不触碰当前块映射：HEAD 或帧头不合法时镜像保持原样，后续归档
+   * 仍可继续处理。SEGM 自身的校验失败不在此列——那是区段语义，按
+   * “整段标记为损坏”处理，不计为输入错误。
+   */
   ingest(reader: SaxReader): Promise<IngestSummary> {
-    const task = this.ingestMutex.then(() => this.doIngest(reader));
+    const task = this.ingestMutex.then(async () => {
+      try {
+        return await this.doIngest(reader);
+      } catch (err) {
+        throw asInputError(err);
+      }
+    });
     this.ingestMutex = task.catch(() => undefined);
     return task;
   }
@@ -114,19 +187,7 @@ export class Storage {
     if (first.type !== FRAME_HEAD) {
       throw new ProtocolError('归档第一帧必须是 HEAD');
     }
-    const headBuf = await reader.take(first.payloadLength);
-    let head: Record<string, unknown>;
-    try {
-      head = JSON.parse(headBuf.toString('utf8'));
-    } catch {
-      throw new ProtocolError('HEAD 元数据不是合法 JSON');
-    }
-    if (typeof head.diskSize === 'number' && head.diskSize !== this.diskSize) {
-      throw new ProtocolError(
-        `HEAD 声明 diskSize=${head.diskSize} 与服务端 ${this.diskSize} 不一致`,
-      );
-    }
-    summary.head = head;
+    summary.head = await this.readHead(reader, first);
 
     for (;;) {
       const frame = await reader.nextHeader();
@@ -146,6 +207,97 @@ export class Storage {
       summary.outcomes.push(await this.processSegment(reader, frame));
     }
     return summary;
+  }
+
+  /**
+   * 流式读取 HEAD 清单：字节原样落盘（供回执逐项回显），同时边读边做
+   * UTF-8 + JSON 语法校验。内存只占用固定大小的块，与清单大小无关。
+   *
+   * 校验失败会删除本次临时文件并抛出输入错误；由于 HEAD 尚未影响任何
+   * 块映射或区段注册表，原镜像保持不变。
+   */
+  private async readHead(reader: SaxReader, header: FrameHeader): Promise<HeadEcho> {
+    const byteLength = header.payloadLength;
+    if (byteLength > MAX_HEAD_PAYLOAD) {
+      throw new ProtocolError(`HEAD 载荷过大：${byteLength} 字节`);
+    }
+    const tmpPath = join(this.root, `head-${++this.nextHeadId}.json.tmp`);
+    const validator = new HeadJsonValidator();
+    let info: HeadJsonInfo | null = null;
+    let failure: Error | null = null;
+    const out = createWriteStream(tmpPath, { highWaterMark: 128 * 1024 });
+    out.on('error', (err) => {
+      failure ??= err;
+    });
+
+    try {
+      for await (const chunk of reader.payload(byteLength)) {
+        if (failure) {
+          continue; // 仍然排空载荷，保持帧边界
+        }
+        try {
+          validator.feed(chunk);
+        } catch (err) {
+          failure = err as Error;
+          continue;
+        }
+        if (!out.write(chunk)) {
+          // 写端出错时不会再有 drain，同时监听 close/error 以免悬挂
+          await new Promise<void>((resolve) => {
+            const settle = (): void => {
+              out.off('drain', settle);
+              out.off('close', settle);
+              out.off('error', settle);
+              resolve();
+            };
+            out.once('drain', settle);
+            out.once('close', settle);
+            out.once('error', settle);
+          });
+        }
+      }
+      if (!failure) {
+        try {
+          info = validator.finish();
+        } catch (err) {
+          failure = err as Error;
+        }
+      }
+    } catch (err) {
+      failure ??= err as Error;
+    }
+
+    await new Promise<void>((resolve) => {
+      if (out.destroyed || out.closed || failure) {
+        // 失败路径下直接销毁，callback 可能永远不会触发
+        out.destroy();
+        resolve();
+      } else {
+        out.end(() => resolve());
+      }
+    });
+
+    if (failure) {
+      await rm(tmpPath, { force: true });
+      throw new ProtocolError(`HEAD 元数据非法：${failure.message}`);
+    }
+
+    if (info === null) {
+      await rm(tmpPath, { force: true });
+      throw new ProtocolError('HEAD 元数据非法：JSON 未完成');
+    }
+    const parsed = info as HeadJsonInfo;
+    if (!parsed.isObject) {
+      await rm(tmpPath, { force: true });
+      throw new ProtocolError('HEAD 元数据必须是 JSON 对象');
+    }
+    if (parsed.diskSize !== null && parsed.diskSize !== this.diskSize) {
+      await rm(tmpPath, { force: true });
+      throw new ProtocolError(
+        `HEAD 声明 diskSize=${parsed.diskSize} 与服务端 ${this.diskSize} 不一致`,
+      );
+    }
+    return { path: tmpPath, byteLength, diskSize: parsed.diskSize };
   }
 
   private validateRange(header: FrameHeader): void {
@@ -378,7 +530,7 @@ export class Storage {
       corruptSegments: this.corrupted,
       queries: this.queries,
       bytesServed: this.bytesServed,
-      peakRssKiB: process.resourceUsage().maxRSS,
+      peakRssKiB: peakResidentKiB(),
     };
   }
 }

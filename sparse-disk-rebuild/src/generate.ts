@@ -3,12 +3,16 @@
  *
  * 用法：
  *   generate.js --out FILE --disk-size N [--seg offset:length:kind[:fill]]...
- *               [--bad flip|truncate] [--gzip-level 1]
+ *               [--bad flip|truncate|head-brackets] [--gzip-level 1]
+ *               [--head-mib N]
  *
  *   kind=pattern  明文为 format.ts 中可逐块验证的确定性模式
  *   kind=fill     明文为 --fill 指定的单个字节重复
  *   --bad flip     在 gzip 流末尾翻转若干字节 -> gzip CRC/ISIZE 校验失败
  *   --bad truncate 丢掉归档末尾 256 字节      -> 压缩内容提前结束
+ *   --bad head-brackets
+ *                  HEAD 清单末尾的嵌套括号错配（字节数不变，其后区段仍有效）
+ *   --head-mib N  HEAD 清单补齐到约 N MiB 的合法 JSON（大清单压力场景）
  */
 
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -26,6 +30,8 @@ import {
   buildHeader,
   fillPatternBlock,
 } from './format.js';
+
+const MiB = 1024 * 1024;
 
 interface SegSpec {
   offset: number;
@@ -104,12 +110,87 @@ async function writeAll(stream: ReturnType<typeof createWriteStream>, buf: Buffe
   }
 }
 
+/**
+ * 构造 HEAD 元数据载荷。
+ *
+ * 普通模式下如实写出 --seg 声明的区段。指定 --head-mib 时，清单会在
+ * `segments` 数组里追加大量结构相同的条目，再用顶层字符串字段补足到
+ * 目标字节数，形成一份约 N MiB 但仍完全合法的 JSON 清单。
+ *
+ * `brokenBrackets=true` 时，保持总字节数不变，仅把尾部闭合替换成错配的
+ * `]`，模拟“末尾嵌套括号错配、但后面仍跟着有效区段”的输入。
+ */
+function buildHeadPayload(
+  diskSize: number,
+  specs: SegSpec[],
+  targetBytes: number,
+  brokenBrackets: boolean,
+): Buffer {
+  const listed = specs.map((s) => ({
+    offset: s.offset,
+    expandedLength: s.length,
+    kind: s.kind,
+  }));
+
+  let json: string;
+  if (targetBytes <= 0) {
+    json = JSON.stringify({
+      format: 'SAX1',
+      diskSize,
+      blockSize: BLOCK_SIZE,
+      createdAt: new Date().toISOString(),
+      segments: listed,
+    });
+  } else {
+    // 首尾骨架各算一次，条目逐条累加字节数，避免反复整体序列化。
+    const headPrefix =
+      `{"format":"SAX1","diskSize":${diskSize},"blockSize":${BLOCK_SIZE},` +
+      `"template":"segment-inventory","segments":[`;
+    const tailAfterSegments = `]`;
+    const entryTexts: string[] = listed.map((s) => JSON.stringify(s));
+    let bodyBytes = entryTexts.reduce((n, t) => n + Buffer.byteLength(t) + 1, 0);
+    let id = listed.length;
+    const skeleton = Buffer.byteLength(headPrefix) + Buffer.byteLength(tailAfterSegments);
+    while (skeleton + bodyBytes < targetBytes - 64 && id <= 4_000_000) {
+      const text = JSON.stringify({
+        id,
+        offset: (id * BLOCK_SIZE) % diskSize,
+        expandedLength: BLOCK_SIZE * (1 + (id % 7)),
+        kind: id % 3 === 0 ? 'pattern' : 'fill',
+        note: 'segment-inventory-entry',
+      });
+      entryTexts.push(text);
+      bodyBytes += Buffer.byteLength(text) + 1;
+      id++;
+    }
+    let manifest =
+      headPrefix + entryTexts.join(',') + tailAfterSegments + '}';
+    // 在顶层对象尾部补一个长字符串字段，长度精确到单字节。
+    const need = targetBytes - Buffer.byteLength(manifest);
+    if (need >= 12) {
+      manifest =
+        manifest.slice(0, -1) + ',"pad":"' + ' '.repeat(need - 10) + '"}';
+    }
+    json = manifest;
+  }
+
+  const buf = Buffer.from(json, 'utf8');
+  if (!brokenBrackets) {
+    return buf;
+  }
+  // 末尾 `}` -> `]`：少一个闭合对象、多一个未匹配的 `]`，长度不变。
+  const broken = Buffer.from(buf);
+  broken[broken.length - 1] = 0x5d;
+  return broken;
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   let out = '';
   let diskSize = 0;
-  let bad: 'flip' | 'truncate' | null = null;
+  let bad: 'flip' | 'truncate' | 'head-brackets' | null = null;
   let gzipLevel = 1;
+  let headMiB = 0;
   const specs: SegSpec[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -129,12 +210,17 @@ async function main(): Promise<void> {
       specs.push(parseSeg(next()));
     } else if (key === '--bad') {
       const v = next();
-      if (v !== 'flip' && v !== 'truncate') {
-        throw new Error('--bad 仅支持 flip 或 truncate');
+      if (v !== 'flip' && v !== 'truncate' && v !== 'head-brackets') {
+        throw new Error('--bad 仅支持 flip、truncate 或 head-brackets');
       }
       bad = v;
     } else if (key === '--gzip-level') {
       gzipLevel = Number(next());
+    } else if (key === '--head-mib') {
+      headMiB = Number(next());
+      if (!Number.isFinite(headMiB) || headMiB < 0) {
+        throw new Error('--head-mib 必须为非负数');
+      }
     } else {
       throw new Error(`未知参数: ${key}`);
     }
@@ -145,19 +231,11 @@ async function main(): Promise<void> {
 
   const workDir = dirname(out);
   const archive = createWriteStream(out);
-  const headPayload = Buffer.from(
-    JSON.stringify({
-      format: 'SAX1',
-      diskSize,
-      blockSize: BLOCK_SIZE,
-      createdAt: new Date().toISOString(),
-      segments: specs.map((s) => ({
-        offset: s.offset,
-        expandedLength: s.length,
-        kind: s.kind,
-      })),
-    }),
-    'utf8',
+  const headPayload = buildHeadPayload(
+    diskSize,
+    specs,
+    headMiB > 0 ? Math.round(headMiB * MiB) : 0,
+    bad === 'head-brackets',
   );
   await writeAll(archive, buildHeader(FRAME_HEAD, 0, 0, headPayload.length));
   await writeAll(archive, headPayload);

@@ -24,7 +24,13 @@ import {
   parseHeader,
 } from './format.js';
 
-const QUEUE_HIGH_WATER = 128 * 1024;
+/**
+ * 队列高水位。上游流单次 read() 可能返回远大于高水位的块（HTTP socket
+ * 的块大小可达 64 KiB～1 MiB），因此这里取一个较小的值，允许单块越过
+ * 一次，队列稳定后仍远小于内存预算。
+ */
+const QUEUE_HIGH_WATER = 32 * 1024;
+const QUEUE_LOW_WATER = 8 * 1024;
 
 interface Waiter {
   size: number;
@@ -53,9 +59,19 @@ export class SaxReader {
     this.stream.on('readable', () => this.drain());
   }
 
+  /**
+   * 把内核/上游流里当前可用的数据全部搬进队列，然后服务等待者。
+   *
+   * `read()` 每次只返回一块缓冲；如果边读边检查 waiter，一次事件里就会
+   * 先把上游流抽干（几百 MiB）却没有及时暂停。这里必须先灌满队列并把
+   * 上游暂停，再交出数据，队列才会稳定停在 QUEUE_HIGH_WATER 附近。
+   */
   private drain(): void {
-    let chunk: Buffer | null;
-    while ((chunk = this.stream.read() as Buffer | null) !== null) {
+    while (this.queuedBytes < QUEUE_HIGH_WATER) {
+      const chunk = this.stream.read() as Buffer | null;
+      if (chunk === null) {
+        break;
+      }
       this.queue.push(chunk);
       this.queuedBytes += chunk.length;
     }
@@ -71,7 +87,7 @@ export class SaxReader {
   private applyBackpressure(): void {
     if (this.queuedBytes >= QUEUE_HIGH_WATER) {
       this.stream.pause();
-    } else {
+    } else if (this.queuedBytes <= QUEUE_LOW_WATER) {
       this.stream.resume();
     }
   }
@@ -130,7 +146,9 @@ export class SaxReader {
     }
     return new Promise<Buffer>((resolve, reject) => {
       this.pending = { size: max, resolve, reject };
-      this.stream.resume();
+      // 队列已空但仍可能有已到达却未 read() 的字节（尾部不足一块时尤其
+      // 常见）；先主动排水，再恢复上游，避免等待一个不会再来的 readable。
+      this.drain();
     });
   }
 

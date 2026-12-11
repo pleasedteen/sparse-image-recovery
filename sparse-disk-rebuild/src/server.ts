@@ -19,12 +19,13 @@
  *   dataIncluded=false，整个响应不含任何数据字节。
  */
 
-import { createServer, ServerResponse } from 'node:http';
+import { createServer, IncomingMessage, ServerResponse } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import { Storage } from './storage.js';
+import { IngestSummary, InputError, Storage } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -94,10 +95,59 @@ function sendError(res: ServerResponse, err: unknown): void {
     res.destroy();
     return;
   }
-  const status = err instanceof ProtocolError ? 400 : 500;
+  const status = err instanceof InputError || err instanceof ProtocolError ? 400 : 500;
   sendJson(res, status, {
     error: err instanceof Error ? err.message : String(err),
   });
+}
+
+/**
+ * 把摄入结果写成 JSON 回执。HEAD 清单可能非常大，不能在内存里展开成
+ * 对象再序列化：这里先写 `{"head":`，再把清单文件原样逐字节拼进去，
+ * 然后补上区段处理结果。清单字节与上传内容完全一致，因此解析回执得到
+ * 的 `head` 与原清单逐项相同。
+ */
+function sendIngestSummary(
+  res: ServerResponse,
+  summary: IngestSummary,
+  cleanup: () => Promise<void>,
+): void {
+  const outcomes = JSON.stringify(summary.outcomes);
+  const head = summary.head;
+  const prefix = Buffer.from(`{"head":`, 'utf8');
+  const tail = Buffer.from(
+    (head ? '' : 'null') +
+      `,"outcomes":${outcomes},"eofReceived":${summary.eofReceived}}`,
+    'utf8',
+  );
+  const contentLength = prefix.length + (head?.byteLength ?? 0) + tail.length;
+
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': contentLength,
+  });
+
+  void (async () => {
+    try {
+      await writeWithBackpressure(res, prefix);
+      if (head) {
+        for await (const chunk of createReadStream(head.path, { highWaterMark: 128 * 1024 })) {
+          await writeWithBackpressure(res, chunk as Buffer);
+        }
+      }
+      await writeWithBackpressure(res, tail);
+      res.end();
+    } catch {
+      res.destroy();
+    } finally {
+      await cleanup();
+    }
+  })();
+}
+
+/** 连接可能仍有未读的上传字节；丢弃它们，保证 keep-alive 可以继续复用。 */
+function drainRequest(req: IncomingMessage): void {
+  req.resume();
 }
 
 async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<void> {
@@ -187,8 +237,14 @@ async function main(): Promise<void> {
         try {
           const reader = new SaxReader(req);
           const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          sendIngestSummary(res, summary, async () => {
+            if (summary.head) {
+              await rm(summary.head.path, { force: true });
+            }
+          });
         } catch (err) {
+          // 输入错误不得影响镜像；把剩余上传字节读空，保持连接可用。
+          drainRequest(req);
           sendError(res, err);
         }
       })();
