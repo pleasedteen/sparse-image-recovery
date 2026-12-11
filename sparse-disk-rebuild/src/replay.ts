@@ -17,6 +17,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { open, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { BLOCK_SIZE, patternByte } from './format.js';
+import { runBigMetadataReplay } from './big-replay.js';
 
 const MiB = 1024 * 1024;
 const DISK_SIZE = 512 * MiB;
@@ -106,13 +107,12 @@ async function uploadWithPacing(
   baseUrl: string,
   filePath: string,
   onBeforePublish: () => void,
-): Promise<{ summary: unknown; concurrentQueries: number; prePublishQueries: number }> {
+): Promise<{ summary: unknown; concurrentQueries: number }> {
   const handle = await open(filePath, 'r');
   const nodeReadable = handle.createReadStream({ highWaterMark: 256 * 1024 });
   // 用异步迭代器消费，避免在缓冲不足时手动 read(size) 误判流结束
   const nodeIter = nodeReadable[Symbol.asyncIterator]();
   let uploadDone = false;
-  let prePublishQueries = 0;
 
   // 轻微节流（每个数据块暂停 2ms，总量约 1s 内），给并发查询留出明确窗口
   const webStream = new ReadableStream<Uint8Array>({
@@ -158,7 +158,6 @@ async function uploadWithPacing(
       count++;
       const stillHole = q.frames.length === 1 && q.frames[0]!.type === 'hole';
       if (stillHole && !uploadDone) {
-        prePublishQueries++;
         onBeforePublish();
       }
       if (!stillHole) {
@@ -178,9 +177,8 @@ async function uploadWithPacing(
   }
   const summary = await response.json();
   await handle.close();
-  return { summary, concurrentQueries, prePublishQueries };
+  return { summary, concurrentQueries };
 }
-
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -536,6 +534,48 @@ async function fileToWebStream(path: string): Promise<ReadableStream<Uint8Array>
   });
 }
 
+/**
+ * 大元数据验收（`npm run replay -- --big`，或 `node dist/replay.js --big`）：
+ * 两轮对照，各用全新服务进程。
+ *   A. 200 MiB 合法元数据 + 有效区段；
+ *   B. 同样的归档，仅元数据末尾损坏。
+ * 每轮都在上传未结束时独立查询，并在结束时检查峰值 RSS。
+ */
+async function runBigMode(projectDir: string, workDir: string): Promise<void> {
+  const metaBytes = Number(process.env.BIG_META_MIB ?? 200) * MiB;
+  const segLength = Number(process.env.BIG_SEG_MIB ?? 32) * MiB;
+  console.log(
+    `大元数据对照：HEAD ${(metaBytes / MiB).toFixed(0)} MiB，区段 ${(segLength / MiB).toFixed(0)} MiB（全部内存预算 192 MiB）`,
+  );
+  const t0 = Date.now();
+  const checks = await runBigMetadataReplay({
+    projectDir,
+    workDir,
+    diskSize: DISK_SIZE,
+    metaBytes,
+    segOffset: SEG_OFFSET,
+    segLength,
+    paceBytes: 128 * 1024,
+    paceMs: Number(process.env.BIG_PACE_MS ?? 4),
+  });
+  const t1 = Date.now();
+  let allOk = true;
+  for (const c of checks) {
+    if (c.name.endsWith('详情')) {
+      console.log(`      ↳ ${c.detail}`);
+      allOk &&= c.ok;
+      continue;
+    }
+    console.log(`${c.ok ? '  ✔' : '  ✘'} ${c.name} —— ${c.detail}`);
+    allOk &&= c.ok;
+  }
+  console.log(`\n两轮对照总用时：${((t1 - t0) / 1000).toFixed(1)}s（不含 npm install）`);
+  if (!allOk) {
+    process.exit(1);
+  }
+  console.log('大元数据验收全部通过。');
+}
+
 function printChecks(round: string, checks: CheckResult[]): boolean {
   console.log(`\n=== ${round} ===`);
   let allOk = true;
@@ -551,6 +591,12 @@ async function main(): Promise<void> {
   const workDir = join(projectDir, 'replay-work');
   await rm(workDir, { recursive: true, force: true });
   await mkdir(workDir, { recursive: true });
+
+  const argSet = new Set(process.argv.slice(2));
+  if (argSet.has('--big')) {
+    await runBigMode(projectDir, workDir);
+    return;
+  }
 
   console.log('生成归档（good / bad-flip / bad-truncate / patch）...');
   const archives = await generateArchives(workDir);

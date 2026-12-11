@@ -6,6 +6,7 @@
  *   GET  /stats                          计数器与进程峰值 RSS（KiB）
  *   GET  /range?offset=&length=&metadata=0|1
  *                                        任意范围查询，二进制 RDR1 响应
+ *   GET  /metadata                       回读最近一次成功接收的 HEAD 元数据原字节
  *   POST /archive                        流式上传一个 SAX1 归档
  *
  * RDR1 响应布局（小端序）：
@@ -20,11 +21,12 @@
  */
 
 import { createServer, ServerResponse } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
-import { Storage } from './storage.js';
+import { Storage, IngestSummary } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -106,6 +108,51 @@ async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<
   }
 }
 
+/**
+ * 发送归档回执。元数据可能高达数百 MiB，因此不是 `JSON.stringify` 整个
+ * 摘要，而是把 `meta`、`outcomes`、`eofReceived` 以及 HEAD 原始 JSON 对象
+ * （从 head.json 流式拷贝，逐字节保留，不再解析）拼成一个 JSON 文档：
+ *
+ *   {"meta":{...},"metadata":<HEAD 原字节>,"outcomes":[...],"eofReceived":true}
+ *
+ * 这样“成功回执中能读到完整元数据”无需在内存中构建巨型字符串/对象，
+ * RSS 与元数据大小无关。
+ */
+async function sendIngestSummary(res: ServerResponse, summary: IngestSummary): Promise<void> {
+  const { headPath, meta, outcomes, eofReceived } = summary;
+  const headLen = meta.length;
+  // 回执形状固定为：
+  //   {"meta":{...},"metadata":<HEAD 原字节>,"outcomes":[...],"eofReceived":true}
+  // 其中 metadata 原样嵌入，其余段都很小，可安全 JSON.stringify。
+  const prefix = Buffer.from(
+    `{"meta":${JSON.stringify(meta)},"metadata":`,
+    'utf8',
+  );
+  const suffix = Buffer.from(
+    `,"outcomes":${JSON.stringify(outcomes)},"eofReceived":${JSON.stringify(eofReceived)}}`,
+    'utf8',
+  );
+  const contentLength = prefix.length + (headPath ? headLen : 4) + suffix.length;
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': contentLength,
+    'x-metadata-length': headLen,
+    'x-metadata-sha256': meta.sha256,
+    'cache-control': 'no-store',
+  });
+  await writeWithBackpressure(res, prefix);
+  if (headPath) {
+    const stream = createReadStream(headPath, { highWaterMark: 128 * 1024 });
+    for await (const chunk of stream) {
+      await writeWithBackpressure(res, chunk as Buffer);
+    }
+  } else {
+    await writeWithBackpressure(res, Buffer.from('null', 'utf8'));
+  }
+  await writeWithBackpressure(res, suffix);
+  res.end();
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   await rm(args.dataDir, { recursive: true, force: true });
@@ -122,6 +169,33 @@ async function main(): Promise<void> {
 
     if (req.method === 'GET' && url.pathname === '/stats') {
       sendJson(res, 200, storage.stats());
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/metadata') {
+      void (async () => {
+        try {
+          const meta = storage.headMetadata();
+          if (meta === null) {
+            throw new ProtocolError('尚未接收到合法的 HEAD 元数据');
+          }
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': meta.length,
+            'x-metadata-sha256': meta.sha256,
+            'cache-control': 'no-store',
+          });
+          const stream = createReadStream(meta.path, { highWaterMark: 128 * 1024 });
+          for await (const chunk of stream) {
+            if (!res.write(chunk)) {
+              await new Promise<void>((resolve) => res.once('drain', () => resolve()));
+            }
+          }
+          res.end();
+        } catch (err) {
+          sendError(res, err);
+        }
+      })();
       return;
     }
 
@@ -187,7 +261,7 @@ async function main(): Promise<void> {
         try {
           const reader = new SaxReader(req);
           const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          await sendIngestSummary(res, summary);
         } catch (err) {
           sendError(res, err);
         }

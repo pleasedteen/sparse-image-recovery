@@ -2,13 +2,14 @@
  * SAX1 流式读取器。
  *
  * 直接消费 Node 的 IncomingMessage：内部维护一个小缓冲队列，数据不足
- * 时 await 上游；队列积压超过 QUEUE_HIGH_WATER 时暂停 socket，消费后
- * 恢复，保证慢查询/慢磁盘不会把整个归档缓冲进内存。
+ * 时 await 上游。全程使用 paused mode（'readable' + read()），由可读流
+ * 自身的水位限制上游，队列中只保存当前已可读的少数小块，内存占用与
+ * 归档大小无关。
  *
  * 用法：
  *   const reader = new SaxReader(req);
  *   const head = await reader.nextHeader();      // 先读 HEAD
- *   const headPayload = await reader.take(head.payloadLength);
+ *   for await (const chunk of reader.payload(head.payloadLength)) { ... }
  *   let frame;
  *   while ((frame = await reader.nextHeader()) && frame.type !== FRAME_EOFA) {
  *     for await (const chunk of reader.payload(frame.payloadLength)) { ... }
@@ -37,50 +38,105 @@ export class SaxReader {
   private readonly queue: Buffer[] = [];
   private queuedBytes = 0;
   private finished = false;
+  private error: Error | null = null;
   private pending: Waiter | null = null;
+  private discarding = false;
+  private readableWaiters: Array<() => void> = [];
 
   constructor(stream: Readable) {
     this.stream = stream;
     this.stream.on('error', (err) => this.fail(err));
     this.stream.on('end', () => {
       this.finished = true;
-      if (this.pending && this.queuedBytes === 0) {
-        const waiter = this.pending;
-        this.pending = null;
-        waiter.reject(new ProtocolError('归档连接在帧传输中途结束'));
+      this.settle();
+      this.flushReadableWaiters();
+    });
+    this.stream.on('close', () => {
+      // 连接被对端直接关闭（未触发 end）时，同样视为流结束
+      if (!this.finished) {
+        this.finished = true;
+        this.settle();
+        this.flushReadableWaiters();
       }
     });
-    this.stream.on('readable', () => this.drain());
+    this.stream.on('readable', () => this.pump());
+    this.stream.read(0);
   }
 
-  private drain(): void {
-    let chunk: Buffer | null;
-    while ((chunk = this.stream.read() as Buffer | null) !== null) {
+  private flushReadableWaiters(): void {
+    const waiters = this.readableWaiters;
+    this.readableWaiters = [];
+    for (const w of waiters) {
+      w();
+    }
+  }
+
+  /**
+   * 从上游拉取数据，但队列超过高水位就停手：剩余数据留在可读流内部
+   * 缓冲中，由流自身的 highWaterMark 继续反压 socket。这是 paused mode
+   * 下唯一可靠的内存上限来源——绝不能无界地 read() 直到 null。
+   */
+  private pump(): void {
+    if (this.discarding) {
+      while (this.stream.read() !== null) {
+        /* 丢弃 */
+      }
+      this.flushReadableWaiters();
+      return;
+    }
+    while (this.queuedBytes < QUEUE_HIGH_WATER) {
+      const chunk = this.stream.read() as Buffer | null;
+      if (chunk === null) {
+        break;
+      }
       this.queue.push(chunk);
       this.queuedBytes += chunk.length;
     }
-    if (this.pending && this.queuedBytes > 0) {
-      const waiter = this.pending;
-      this.pending = null;
-      const n = Math.min(waiter.size, this.queuedBytes);
-      waiter.resolve(this.takeFromQueue(n));
-    }
-    this.applyBackpressure();
+    this.settle();
   }
 
-  private applyBackpressure(): void {
-    if (this.queuedBytes >= QUEUE_HIGH_WATER) {
-      this.stream.pause();
-    } else {
-      this.stream.resume();
+  private settle(): void {
+    if (this.pending === null) {
+      return;
+    }
+    if (this.queuedBytes > 0) {
+      const waiter = this.pending;
+      this.pending = null;
+      waiter.resolve(this.takeFromQueue(Math.min(waiter.size, this.queuedBytes)));
+    } else if (this.finished || this.error) {
+      const waiter = this.pending;
+      this.pending = null;
+      waiter.reject(this.error ?? new ProtocolError('归档连接在帧传输中途结束'));
     }
   }
 
   private fail(err: Error): void {
-    if (this.pending) {
-      const waiter = this.pending;
-      this.pending = null;
-      waiter.reject(err);
+    this.error = err;
+    this.settle();
+    this.flushReadableWaiters();
+  }
+
+  /**
+   * 出错后“丢弃式排空”：持续读取并丢弃剩余字节，直到连接结束。
+   *
+   * HEAD 元数据非法时归档整体无效，但服务端仍需把请求体读完再响应，
+   * 否则客户端可能因提早收到响应/连接被关而看到连接重置而不是归档错误。
+   * 排空时不再理会队首水位：调用方已不会再消费，必须主动 read() 直到
+   * null，才能让 socket 继续流动。丢弃的块即刻释放，内存保持常数。
+   */
+  async drain(): Promise<void> {
+    this.discarding = true;
+    this.queue.length = 0;
+    this.queuedBytes = 0;
+    while (!this.finished && !this.error) {
+      await new Promise<void>((resolve) => {
+        this.readableWaiters.push(resolve);
+        // 已有数据滞留在内部缓冲时，'readable' 不会再触发，主动拉取
+        setImmediate(() => this.pump());
+      });
+      if (this.error) {
+        return;
+      }
     }
   }
 
@@ -121,16 +177,19 @@ export class SaxReader {
   /** 读取至多 max 字节的一个数据块（至少 1 字节，除非流结束）。 */
   private readSome(max: number): Promise<Buffer> {
     if (this.queuedBytes > 0) {
-      const n = Math.min(max, this.queuedBytes);
-      this.applyBackpressure();
-      return Promise.resolve(this.takeFromQueue(n));
+      const out = this.takeFromQueue(Math.min(max, this.queuedBytes));
+      this.pump();
+      return Promise.resolve(out);
     }
     if (this.finished) {
-      return Promise.reject(new ProtocolError('归档连接在帧传输中途结束'));
+      return Promise.reject(
+        this.error ?? new ProtocolError('归档连接在帧传输中途结束'),
+      );
     }
     return new Promise<Buffer>((resolve, reject) => {
       this.pending = { size: max, resolve, reject };
-      this.stream.resume();
+      // 可能已有数据滞留在可读流内部缓冲中：主动拉取一次
+      this.pump();
     });
   }
 
@@ -146,7 +205,6 @@ export class SaxReader {
       parts.push(buf);
       remaining -= buf.length;
     }
-    this.applyBackpressure();
     return parts.length === 1 ? parts[0]! : Buffer.concat(parts, n);
   }
 
@@ -170,14 +228,14 @@ export class SaxReader {
     return parseHeader(buf);
   }
 
-  /** 一次性读取较短载荷（HEAD 的 JSON 元数据）。 */
+  /** 一次性读取较短载荷（仅用于小型控制帧）。 */
   async take(n: number): Promise<Buffer> {
     return this.readExact(n);
   }
 
   /**
-   * 异步生成当前 SEGM 帧的压缩载荷块。调用方必须把生成器跑完，
-   * 即使解压中途报错也要 drain 剩余字节，帧边界才能保持正确。
+   * 异步生成当前 SEGM/HEAD 帧的载荷块。调用方必须把生成器跑完，
+   * 即使中途报错也要 drain 剩余字节，帧边界才能保持正确。
    */
   async *payload(total: number): AsyncGenerator<Buffer, void, void> {
     let remaining = total;

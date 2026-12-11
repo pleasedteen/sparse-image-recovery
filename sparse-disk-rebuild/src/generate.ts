@@ -7,8 +7,10 @@
  *
  *   kind=pattern  明文为 format.ts 中可逐块验证的确定性模式
  *   kind=fill     明文为 --fill 指定的单个字节重复
+ *   --head-size N 把 HEAD 元数据填充到恰好 N 字节（UTF-8 JSON，含多字节字符样例）
  *   --bad flip     在 gzip 流末尾翻转若干字节 -> gzip CRC/ISIZE 校验失败
  *   --bad truncate 丢掉归档末尾 256 字节      -> 压缩内容提前结束
+ *   --bad meta-tail 仅破坏 HEAD 元数据末尾若干字节（其余帧原样保留）
  */
 
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -104,12 +106,68 @@ async function writeAll(stream: ReturnType<typeof createWriteStream>, buf: Buffe
   }
 }
 
+interface HeadSpec {
+  totalBytes: number;
+  prefix: Buffer;
+  suffix: Buffer;
+}
+
+/**
+ * 构造恰好 totalBytes 字节的 UTF-8 JSON 对象（HEAD 元数据载荷）的生成参数。
+ *
+ * 载荷 = prefix + 若干 “填充片段” + suffix；填充片段含 ASCII 与多字节
+ * UTF-8 字符，确保服务端的增量 UTF-8/JSON 校验真正跨块工作。生成端按块
+ * 写入，绝不持有整份元数据；接收端同样流式校验，元数据大小不影响 RSS。
+ */
+function buildHeadSpec(
+  totalBytes: number,
+  fields: { format: string; diskSize: number; blockSize: number; segments: unknown[] },
+  nowIso: string,
+): HeadSpec {
+  const prefix = Buffer.from(
+    JSON.stringify({ ...fields, createdAt: nowIso }).slice(0, -1) + ',"padding":"',
+    'utf8',
+  );
+  const suffix = Buffer.from('"}', 'utf8');
+  const fillBytes = totalBytes - prefix.length - suffix.length;
+  if (fillBytes < 0) {
+    throw new Error(`--head-size 过小，至少需要 ${prefix.length + suffix.length} 字节`);
+  }
+  return { totalBytes, prefix, suffix };
+}
+
+/** 逐块写入 HEAD 载荷，内存占用固定为 1 MiB 填充块。 */
+async function writeHeadPayload(
+  archive: ReturnType<typeof createWriteStream>,
+  spec: HeadSpec,
+): Promise<void> {
+  const unit = Buffer.from(
+    'SAX1-元数据-填充-abcdefghijklmnopqrstuvwxyz-0123456789-片段;',
+    'utf8',
+  );
+  const tile = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < tile.length; i += unit.length) {
+    unit.copy(tile, i, 0, Math.min(unit.length, tile.length - i));
+  }
+  await writeAll(archive, spec.prefix);
+  let remaining = spec.totalBytes - spec.prefix.length - spec.suffix.length;
+  while (remaining >= tile.length) {
+    await writeAll(archive, tile);
+    remaining -= tile.length;
+  }
+  if (remaining > 0) {
+    await writeAll(archive, Buffer.alloc(remaining, 0x61));
+  }
+  await writeAll(archive, spec.suffix);
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   let out = '';
   let diskSize = 0;
-  let bad: 'flip' | 'truncate' | null = null;
+  let bad: 'flip' | 'truncate' | 'meta-tail' | null = null;
   let gzipLevel = 1;
+  let headSize = 0;
   const specs: SegSpec[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -129,10 +187,12 @@ async function main(): Promise<void> {
       specs.push(parseSeg(next()));
     } else if (key === '--bad') {
       const v = next();
-      if (v !== 'flip' && v !== 'truncate') {
-        throw new Error('--bad 仅支持 flip 或 truncate');
+      if (v !== 'flip' && v !== 'truncate' && v !== 'meta-tail') {
+        throw new Error('--bad 仅支持 flip、truncate 或 meta-tail');
       }
       bad = v;
+    } else if (key === '--head-size') {
+      headSize = parseSize(next());
     } else if (key === '--gzip-level') {
       gzipLevel = Number(next());
     } else {
@@ -145,22 +205,36 @@ async function main(): Promise<void> {
 
   const workDir = dirname(out);
   const archive = createWriteStream(out);
-  const headPayload = Buffer.from(
-    JSON.stringify({
-      format: 'SAX1',
-      diskSize,
-      blockSize: BLOCK_SIZE,
-      createdAt: new Date().toISOString(),
-      segments: specs.map((s) => ({
-        offset: s.offset,
-        expandedLength: s.length,
-        kind: s.kind,
-      })),
-    }),
-    'utf8',
-  );
-  await writeAll(archive, buildHeader(FRAME_HEAD, 0, 0, headPayload.length));
-  await writeAll(archive, headPayload);
+  const fields = {
+    format: 'SAX1',
+    diskSize,
+    blockSize: BLOCK_SIZE,
+    segments: specs.map((s) => ({
+      offset: s.offset,
+      expandedLength: s.length,
+      kind: s.kind,
+    })),
+  };
+  const headSpec =
+    headSize > 0
+      ? buildHeadSpec(headSize, fields, new Date().toISOString())
+      : {
+          totalBytes: 0,
+          prefix: Buffer.from(
+            JSON.stringify({ ...fields, createdAt: new Date().toISOString() }),
+            'utf8',
+          ),
+          suffix: Buffer.alloc(0),
+        };
+  if (headSize === 0) {
+    headSpec.totalBytes = headSpec.prefix.length;
+  }
+  await writeAll(archive, buildHeader(FRAME_HEAD, 0, 0, headSpec.totalBytes));
+  if (headSize === 0) {
+    await writeAll(archive, headSpec.prefix);
+  } else {
+    await writeHeadPayload(archive, headSpec);
+  }
 
   for (let i = 0; i < specs.length; i++) {
     const spec = specs[i]!;
@@ -209,6 +283,14 @@ async function main(): Promise<void> {
     const stat = await handle.stat();
     await handle.truncate(stat.size - 256);
     await handle.close();
+  } else if (bad === 'meta-tail') {
+    // 仅破坏 HEAD 元数据“内容末尾”的若干字节，帧头与其余帧保持原样：
+    // 把 HEAD 载荷最后 16 字节（suffix 的 `"}` 及其前一字符）写成非法字节。
+    const handle = await open(out, 'r+');
+    const hurtAt = 64 + headSpec.totalBytes - 16;
+    const buf = Buffer.alloc(16, 0xff);
+    await handle.write(buf, 0, buf.length, hurtAt);
+    await handle.close();
   }
 
   console.log(
@@ -216,6 +298,7 @@ async function main(): Promise<void> {
       event: 'archive-generated',
       out,
       diskSize,
+      headBytes: headSpec.totalBytes,
       segments: specs,
       bad,
     }),
