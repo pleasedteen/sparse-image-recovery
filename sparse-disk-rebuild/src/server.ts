@@ -20,11 +20,13 @@
  */
 
 import { createServer, ServerResponse } from 'node:http';
+import { createReadStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BLOCK_SIZE, ProtocolError } from './format.js';
 import { SaxReader } from './sax-reader.js';
 import { Storage } from './storage.js';
+import type { IngestSummary } from './storage.js';
 
 interface CliArgs {
   port: number;
@@ -106,6 +108,67 @@ async function writeWithBackpressure(res: ServerResponse, buf: Buffer): Promise<
   }
 }
 
+/** 把清单暂存文件按 128 KiB 切片写入响应，层层背压，不整文件进内存。 */
+async function writeFileWithBackpressure(
+  res: ServerResponse,
+  filePath: string,
+): Promise<void> {
+  const input = createReadStream(filePath, { highWaterMark: 128 * 1024 });
+  for await (const chunk of input as AsyncIterable<Buffer>) {
+    if (res.write(chunk)) {
+      continue;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onDrain = (): void => {
+        res.off('error', onError);
+        resolve();
+      };
+      const onError = (err: Error): void => {
+        res.off('drain', onDrain);
+        input.destroy();
+        reject(err);
+      };
+      res.once('drain', onDrain);
+      res.once('error', onError);
+    });
+  }
+}
+
+/**
+ * 发送上传回执。回执形状仍是 `{ head, outcomes, eofReceived }`，
+ * 但 `head` 不再是进程内解析出的对象，而是 HEAD 清单的原始 JSON 字节：
+ *
+ *   {"head":<清单原始 JSON>,"outcomes":[...],"eofReceived":true}
+ *
+ * 因此 224 MiB 清单的全部扩展字段逐字节进入回执，服务端无需把清单
+ * 解析成对象图，内存峰值与清单大小无关。
+ */
+async function sendArchiveReceipt(
+  res: ServerResponse,
+  summary: IngestSummary,
+): Promise<void> {
+  const head = summary.head;
+  if (!head) {
+    sendJson(res, 200, summary);
+    return;
+  }
+  const prefix = Buffer.from('{"head":', 'utf8');
+  const suffix = Buffer.from(
+    `,"outcomes":${JSON.stringify(summary.outcomes)}` +
+      `,"eofReceived":${summary.eofReceived ? 'true' : 'false'}}`,
+    'utf8',
+  );
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': prefix.length + head.rawLength + suffix.length,
+    'cache-control': 'no-store',
+  });
+  await writeWithBackpressure(res, prefix);
+  await writeFileWithBackpressure(res, head.rawPath);
+  await writeWithBackpressure(res, suffix);
+  res.end();
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   await rm(args.dataDir, { recursive: true, force: true });
@@ -184,12 +247,17 @@ async function main(): Promise<void> {
 
     if (req.method === 'POST' && url.pathname === '/archive') {
       void (async () => {
+        let summary: IngestSummary | null = null;
         try {
           const reader = new SaxReader(req);
-          const summary = await storage.ingest(reader);
-          sendJson(res, 200, summary);
+          summary = await storage.ingest(reader);
+          await sendArchiveReceipt(res, summary);
         } catch (err) {
+          // HEAD 清单格式错误等致命协议错误走 400；此时尚未发布任何区段。
           sendError(res, err);
+        } finally {
+          // 回执（或错误响应）写出后删除清单暂存文件；失败也不影响下一批。
+          await storage.releaseHead(summary?.head ?? null);
         }
       })();
       return;

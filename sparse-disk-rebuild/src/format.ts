@@ -122,3 +122,20 @@ export function fillPatternBlock(buf: Buffer, blockIndex: number): void {
     buf[i] = patternByte(blockIndex, i);
   }
 }
+
+/**
+ * 224 MiB 级 HEAD 清单扩展字段使用的确定性填充字母表。
+ * 全部是无需 JSON 转义的 ASCII 字符，因此填充字节即 JSON 字符串原文，
+ * 生成器、服务端透传与验收器可以按同一公式逐字节核对完整性。
+ */
+export const MANIFEST_BIG_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+/** 大清单扩展串第 globalIndex 个字节（0 起）的期望字节值。 */
+export function manifestBigByte(globalIndex: number): number {
+  const block = Math.floor(globalIndex / BLOCK_SIZE);
+  const inBlock = globalIndex % BLOCK_SIZE;
+  const slot =
+    (globalIndex * 31 + block * 17 + inBlock) % MANIFEST_BIG_ALPHABET.length;
+  return MANIFEST_BIG_ALPHABET.charCodeAt(slot);
+}
